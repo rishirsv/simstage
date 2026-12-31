@@ -23,7 +23,10 @@ const actionOptions = {
   settle: z.boolean().optional().describe("Wait for animations (default true)."),
 };
 export const computerInputs = {
-  simulator_get_state: z.object({ sessionId, screenshot: screenshotOption }),
+  simulator_get_state: z.object({
+    sessionId, screenshot: screenshotOption,
+    query: z.string().trim().min(1).max(200).optional().describe("Find visible elements by text, role, ID or ref. Case-insensitive substring. Keeps the original refs."),
+  }),
   simulator_screenshot: z.object({ sessionId }),
   simulator_click: z.object({ ...actionOptions, target: computerTargetSchema, clickCount: z.union([z.literal(1), z.literal(2)]).default(1), duration: z.number().min(0.1).max(5).optional().describe("Hold seconds for a long press only.") })
     .refine(value => value.clickCount === 1 || value.duration === undefined, "A double click cannot also be a long press."),

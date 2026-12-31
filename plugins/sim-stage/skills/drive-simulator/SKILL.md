@@ -19,6 +19,8 @@ For an eligible physical-device session, use `device_capture` and `device_action
 
 ## Observe, act, verify
 
+To find a specific control or read visible content without tapping, pass a literal `query` to `simulator_get_state`, for example `{"sessionId":"…","query":"Privacy","screenshot":"never"}`. Search is case-insensitive and limited to visible accessibility elements. Matches retain their original refs and snapshot. Omit `query` to read all visible elements.
+
 1. Read `simulator_get_state` with the returned `sessionId`. Use `screenshot: "always"` for layout, color, images or screenshot evidence; the default `"auto"` can return text without an image.
 2. Choose the current numbered element or `e`-ref. Pass its returned `snapshot` with `simulator_click`, `simulator_scroll` or `simulator_type_text`. Do not invent refs, reuse them from another session, or treat the live-video frame number as an accessibility snapshot.
 3. Read the action's returned state to confirm the intended change. If it is ambiguous, capture again before the next action. A delivered input is not proof of navigation or success.

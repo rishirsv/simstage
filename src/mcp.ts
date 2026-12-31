@@ -9,7 +9,7 @@ import type { OpenAIUiToolMetadata, OpenAIUiResourceMetadata } from "@openai/mcp
 import type { AppleHub } from "./apple.js";
 import { DeviceConflictError } from './session-registry.js';
 import { SessionExpiredError } from "./apple.js";
-import { formatElement, redactSecureFieldValues } from "./elements.js";
+import { formatElement, redactSecureFieldValues, searchElements } from "./elements.js";
 import { actionSchema, DATA_META_KEY, HIERARCHY_META_KEY, liveInputSchema, maxStreamDimension, minStreamDimension, settingsSchema, type Capture, type CaptureState, type ConnectedSession, type Device, type HubState } from "./shared.js";
 import { keyboardInputSchema } from "./keyboard-schema.js";
 import { deviceOperationSchema } from "./device-ops-shared.js";
@@ -61,8 +61,10 @@ export const toolInputs = {
 };
 export type ToolName = keyof typeof toolInputs;
 
+type CaptureDescription = { heading?: string; query?: string };
+
 /** A compact, agent-readable description of the screen. The raw hierarchy stays out of model context. */
-export function describeCapture(capture: Capture, heading?: string): string {
+export function describeCapture(capture: Capture, { heading, query }: CaptureDescription = {}): string {
   const { session, coordinateSpace, screenshot } = capture;
   const lines = [
     heading ?? `${session.device.name} (${session.device.kind}, ${session.device.runtime}) · session ${session.id}`,
@@ -81,22 +83,26 @@ export function describeCapture(capture: Capture, heading?: string): string {
   } else {
     lines.push(`Screenshot ${screenshot.width}×${screenshot.height} px. Scale positions to screen points before tapping.`);
   }
-  if (capture.elements) {
+  if (query && capture.elements?.length) {
+    const { matches, pattern } = searchElements(capture.elements, query);
+    lines.push(`Matches (${matches.length} of ${capture.elements.length} visible). ${matches.length ? "Use original refs with this snapshot. @x,y and size in pt." : "Omit query to see all elements."}`);
+    lines.push(...matches.map(element => formatElement(element, pattern)));
+  } else if (capture.elements) {
     lines.push(capture.elements.length
       ? `Elements (${capture.elements.length}). Refs require snapshot. @x,y tap point and width×height in pt.`
       : "No accessibility elements. Use a screenshot to locate targets.");
-    lines.push(...capture.elements.map(formatElement));
+    lines.push(...capture.elements.map(element => formatElement(element)));
   } else {
     lines.push("Accessibility elements are hidden. Use accessibilityEnabled: true for refs.");
   }
   return lines.join("\n");
 }
 
-export function captureResult(capture: Capture, heading?: string): CallToolResult {
+export function captureResult(capture: Capture, options?: CaptureDescription): CallToolResult {
   const { screenshot, elements: _elements, hierarchy, ...rest } = capture;
   const state: CaptureState = { ...rest, ...(screenshot ? { screenshot: { mimeType: screenshot.mimeType, width: screenshot.width, height: screenshot.height } } : {}) };
   return {
-    content: [{ type: "text", text: describeCapture(capture, heading) }, ...(screenshot ? [{ type: "image" as const, data: screenshot.data, mimeType: screenshot.mimeType }] : [])],
+    content: [{ type: "text", text: describeCapture(capture, options) }, ...(screenshot ? [{ type: "image" as const, data: screenshot.data, mimeType: screenshot.mimeType }] : [])],
     // The viewer shows the raw tree; keeping it in _meta keeps it out of model context.
     _meta: { [DATA_META_KEY]: state, ...(hierarchy !== undefined ? { [HIERARCHY_META_KEY]: redactSecureFieldValues(hierarchy) } : {}) },
   };
@@ -155,7 +161,7 @@ export function describeConnection(session: ConnectedSession): string {
   return `Connected to ${session.device.name} (${session.device.kind}, ${session.device.runtime}). Session ID: ${session.id}.${origins[session.origin]} The viewer now shows this device.`;
 }
 function connectionResult(session: ConnectedSession, prefix = ""): CallToolResult {
-  const result = captureResult(session.observation, prefix + describeConnection(session));
+  const result = captureResult(session.observation, { heading: prefix + describeConnection(session) });
   const observation = result._meta?.[DATA_META_KEY] as CaptureState;
   return {
     ...result,
@@ -251,7 +257,8 @@ export async function callHubTool(hub: Hub, name: string, args: unknown, signal?
       }
       case "simulator_get_state": {
         const input = computerInputs.simulator_get_state.parse(args);
-        return captureResult(await hub.capture(input.sessionId, { simulatorOnly: true, accessibilityEnabled: true, updateAccessibilityPreference: false, screenshot: input.screenshot }));
+        const capture = await hub.capture(input.sessionId, { simulatorOnly: true, accessibilityEnabled: true, updateAccessibilityPreference: false, screenshot: input.screenshot });
+        return captureResult(capture, { query: input.query });
       }
       case "simulator_screenshot": {
         const input = computerInputs.simulator_screenshot.parse(args);

@@ -199,6 +199,33 @@ test("simulator computer tools preserve viewer preferences and route scoped acti
   assert.deepEqual(calls, []);
 });
 
+test("searching visible content keeps the full screen snapshot and refs without exposing secure values", async () => {
+  const { hub, calls } = fakeHub();
+  const geometry = { frame: { x: 10, y: 10, width: 300, height: 40 }, point: { x: 160, y: 30 } };
+  const sample: Capture = { ...frame(), snapshot: 42, elements: [
+    { ...geometry, ref: "e1", role: "Button", label: "Dismiss" },
+    { ...geometry, ref: "e2", role: "SecureTextField", label: "Password", value: "unique secret" },
+    { ...geometry, ref: "e3", role: "StaticText", label: "İstanbul ".repeat(40) + "Light [A+b]" + " End".repeat(100) },
+    { ...geometry, ref: "e4", role: "Link", label: "Details [A+b]" },
+  ] };
+  hub.capture = async () => sample;
+  const search = (query?: string) => callHubTool(hub, "simulator_get_state", { sessionId: session.id, query, screenshot: "always" });
+  const full = await search();
+  const found = await search("  [a+B] ");
+  assert.deepEqual(found._meta, full._meta);
+  assert.deepEqual(found.content[1], full.content[1]);
+  const text = (found.content[0] as { text: string }).text;
+  assert.match(text, /Snapshot: 42/);
+  assert.match(text, /2 of 4 visible/);
+  assert.match(text, /e3.*Light \[A\+b\]/);
+  assert.match(text, /e4.*Details \[A\+b\]/);
+  assert.doesNotMatch(text, /Dismiss|Password|End End End End End End/);
+  const miss = await search("unique secret");
+  assert.match((miss.content[0] as { text: string }).text, /0 of 4 visible/);
+  assert.equal((await search("  ")).isError, true);
+  assert.deepEqual(calls, []);
+});
+
 test("expired session results give the app a precise reconnect signal for the affected session", async () => {
   const { hub } = fakeHub();
   hub.capture = async () => { throw new SessionExpiredError(); };
