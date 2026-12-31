@@ -54,3 +54,22 @@ test("a control nested in a row with the same label is listed once", () => {
   assert.deepEqual(elements.map(element => element.role), ["Cell", "Cell", "Switch"]);
   assert.equal(elements[2]!.value, "1");
 });
+
+test("offscreen and recycled rows cannot be targeted through a visible row", () => {
+  // Reduced from Probe on iOS. Row 8 reports a tap inside the first row.
+  // Row 7 is below the visible table, but within screen bounds.
+  const hierarchy = [
+    "Table, {{16, 524}, {370, 316}}",
+    " Cell, {{16, 524}, {370, 53}}",
+    "  StaticText, {{16, 541}, {44, 20}}, label: 'Row 1', hitPoint: {38, 551}",
+    "  ScrollView, {{246, 532}, {120, 36}}, identifier: 'probe.page', label: 'Page 1', hitPoint: {306, 550}",
+    "   StaticText, {{366, 532}, {120, 36}}, label: 'Page 2', hitPoint: {384, 550}",
+    " Cell, {{16, 842}, {370, 53}}",
+    "  StaticText, {{16, 859}, {47, 20}}, label: 'Row 7', hitPoint: {39, 866}",
+    " Cell, {{16, 895}, {370, 53}}",
+    "  StaticText, {{16, 524}, {47, 20}}, label: 'Row 8', hitPoint: {39, 535}",
+    "Other, {{0, 0}, {0, 0}}",
+    " Button, {{16, 842}, {370, 32}}, label: 'Done'",
+  ].join("\n");
+  assert.deepEqual(summarizeHierarchy(hierarchy, bounds).elements.map(e => e.label), ["Row 1", "Page 1", "Done"]);
+});

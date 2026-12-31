@@ -39,11 +39,19 @@ static id objectMessage(id target, const char *selector) {
     return ((id(*)(id, SEL))objc_msgSend)(target, sel_registerName(selector));
 }
 
-static double milliseconds(uint64_t ticks) {
-    static mach_timebase_info_data_t timebase;
-    if (!timebase.denom) mach_timebase_info(&timebase);
-    return (double)ticks * timebase.numer / timebase.denom / 1e6;
+static double ticksPerMillisecond(void) {
+    static double rate;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        mach_timebase_info_data_t timebase;
+        mach_timebase_info(&timebase);
+        rate = 1e6 * timebase.denom / timebase.numer;
+    });
+    return rate;
 }
+
+static double milliseconds(uint64_t ticks) { return ticks / ticksPerMillisecond(); }
+static uint64_t afterMilliseconds(uint64_t start, double ms) { return start + (uint64_t)(ms * ticksPerMillisecond()); }
 
 static BOOL writeBytes(const void *bytes, size_t length) {
     const uint8_t *cursor = bytes;
@@ -78,37 +86,12 @@ static NSString *developerDirectory(void) {
     return [selected stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
 
-// SimulatorKit's Indigo HID packet layout, as sent by Simulator.app's digitizer.
-#pragma pack(push, 4)
-typedef struct { uint32_t bits, size, remotePort, localPort, voucherPort; int32_t identifier; } IndigoMachHeader;
-typedef struct { uint32_t field1, field2, field3; double xRatio, yRatio, field6, field7, field8; uint32_t field9, field10, field11, field12, field13; double field14, field15, field16, field17, field18; } IndigoTouch;
-typedef struct { uint32_t field1; uint64_t timestamp; uint32_t field3; IndigoTouch touch; } IndigoPayload;
-typedef struct { IndigoMachHeader header; uint32_t innerSize; uint8_t eventType; uint8_t reserved[3]; IndigoPayload payload; } IndigoMessage;
-#pragma pack(pop)
-typedef IndigoMessage *(*IndigoMouseFunction)(CGPoint *location, CGPoint *windowLocation, uint32_t target, NSUInteger eventType, CGSize displaySize, uint32_t edge);
+// Let the selected Xcode build its own HID packets. The first two arguments
+// are pixel locations, one per finger. The framework owns the payload layout.
+typedef struct IndigoMessage IndigoMessage;
+typedef IndigoMessage *(*IndigoMouseFunction)(CGPoint *first, CGPoint *second, uint32_t target, NSUInteger eventType, CGSize displaySize, NSUInteger edge);
 typedef IndigoMessage *(*IndigoHIDFunction)(uint32_t target, uint32_t page, uint32_t usage, uint32_t operation);
 static const uint32_t IndigoDigitizerTarget = 0x32;
-
-/** The simulator ignores the bare mouse packet; Simulator.app's digitizer sends it as two touch payloads. */
-static IndigoMessage *touchMessage(IndigoMouseFunction mouse, CGPoint point, CGSize size, BOOL down) {
-    IndigoMessage *base = mouse(&point, NULL, IndigoDigitizerTarget, down ? 1 : 2, size, 0);
-    if (!base) return NULL;
-    IndigoMessage *message = calloc(1, sizeof(IndigoMessage) + sizeof(IndigoPayload));
-    if (!message) { free(base); return NULL; }
-    message->innerSize = sizeof(IndigoPayload);
-    message->eventType = 2;
-    message->payload.field1 = 0x0b;
-    message->payload.timestamp = mach_absolute_time();
-    message->payload.touch = base->payload.touch;
-    message->payload.touch.xRatio = point.x;
-    message->payload.touch.yRatio = point.y;
-    IndigoPayload *contact = (IndigoPayload *)((uint8_t *)&message->payload + sizeof(IndigoPayload));
-    memcpy(contact, &message->payload, sizeof(IndigoPayload));
-    contact->touch.field1 = 1;
-    contact->touch.field2 = 2;
-    free(base);
-    return message;
-}
 
 typedef struct { uint64_t submitted; uint64_t id; uint64_t capturedAtUnixMs; } CapturedFrame;
 
@@ -160,7 +143,14 @@ static void compressedFrame(void *context, void *sourceContext, OSStatus status,
     IndigoMouseFunction mouseMessage;
     IndigoHIDFunction hidMessage;
     BOOL touching;
+    BOOL paired;
+    dispatch_block_t pendingTap;
+    NSUInteger touchEdge;
+    uint64_t nextDragAt;
+    BOOL batchFailed;
     CGPoint touchPoint;
+    CGPoint secondPoint;
+    uint32_t gestureOrientation;
     _Atomic uint32_t touchOrientation;
     _Atomic uint32_t surfaceWidth;
     _Atomic uint32_t surfaceHeight;
@@ -228,11 +218,14 @@ static BOOL observeOnly = NO;
         self->forceKeyFrame = YES;
         [self encodeLatestFrame];
     });
-    // A static screen still refreshes once per second, keeping viewers' liveness checks satisfied.
-    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
-    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), NSEC_PER_SEC / 4, NSEC_PER_MSEC * 10);
-    dispatch_source_set_event_handler(timer, ^{ @autoreleasepool { [weakSelf idleRefresh]; } });
-    dispatch_resume(timer);
+    // Damage arrives independently. Idle refresh stays below two seconds,
+    // allowing a missed frame plus transport time inside the 5s watchdog.
+    if (!observeOnly) {
+        timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), NSEC_PER_SEC / 2, NSEC_PER_MSEC * 10);
+        dispatch_source_set_event_handler(timer, ^{ @autoreleasepool { [weakSelf idleRefresh]; } });
+        dispatch_resume(timer);
+    }
     diagnostic(@{@"event": @"attached", @"udid": udid, @"screenID": @(selectedID), @"fps": @(maxFPS), @"format": codecType == kCMVideoCodecType_HEVC ? @"hevc-annex-b" : @"h264-annex-b", @"framing": @"uint32be-length-id-capture-unix-ms"});
     return YES;
 }
@@ -267,6 +260,7 @@ static BOOL observeOnly = NO;
 
 - (void)receiveSurface:(IOSurfaceRef)surface {
     lastDamageAt = mach_absolute_time();
+    if (observeOnly) return; // Settling needs the callback, not a retained screen buffer.
     if (latestBuffer) { CVPixelBufferRelease(latestBuffer); latestBuffer = nil; }
     if (!surface || stopping) return;
     OSStatus status = CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface, (__bridge CFDictionaryRef)@{ (id)kCVPixelBufferMetalCompatibilityKey: @YES }, &latestBuffer);
@@ -283,14 +277,13 @@ static BOOL observeOnly = NO;
 }
 
 - (void)idleRefresh {
-    if (observeOnly) return;
     if (stopping) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (!latestBuffer) {
         if (now - startedAt > 10) fail(@"Timed out waiting for a simulator IOSurface.");
         return;
     }
-    if (now - lastEncodedAt >= 1) [self encodeLatestFrame];
+    if (now - lastEncodedAt >= 1.5) [self encodeLatestFrame];
 }
 
 - (BOOL)configureEncoderWithWidth:(size_t)width height:(size_t)height {
@@ -320,19 +313,23 @@ static BOOL observeOnly = NO;
     return YES;
 }
 
+- (void)frameDeadlineReached {
+    deferredFrame = NO;
+    // A newer callback can encode the latest damage before this timer runs.
+    if (pendingFrame) [self encodeLatestFrame];
+}
+
 - (void)encodeLatestFrame {
     if (observeOnly || stopping || !latestBuffer || !attached) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     CFAbsoluteTime earliest = lastEncodedAt + 1.0 / maxFPS;
     if (now < earliest) {
+        pendingFrame = YES;
         if (!deferredFrame) {
             deferredFrame = YES;
             __weak SimulatorStream *weakSelf = self;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((earliest - now) * NSEC_PER_SEC)), queue, ^{
-                SimulatorStream *strongSelf = weakSelf;
-                if (!strongSelf) return;
-                strongSelf->deferredFrame = NO;
-                [strongSelf encodeLatestFrame];
+                [weakSelf frameDeadlineReached];
             });
         }
         return;
@@ -368,6 +365,7 @@ static BOOL observeOnly = NO;
     NSDictionary *frameProperties = keyFrame ? @{ (id)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES } : nil;
     submittedFrames++;
     CapturedFrame *capture = calloc(1, sizeof(CapturedFrame));
+    if (!capture) { CVPixelBufferRelease(ownedBuffer); [self releaseEncoderPermit]; fail(@"Cannot allocate video timing data."); return; }
     capture->submitted = mach_absolute_time();
     capture->id = submittedFrames;
     capture->capturedAtUnixMs = capturedAtUnixMs;
@@ -399,7 +397,14 @@ static BOOL observeOnly = NO;
             CFDictionaryRef attachment = attachments && CFArrayGetCount(attachments) ? CFArrayGetValueAtIndex(attachments, 0) : nil;
             BOOL keyframe = !attachment || CFDictionaryGetValue(attachment, kCMSampleAttachmentKey_NotSync) != kCFBooleanTrue;
             CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
-            NSMutableData *packet = [NSMutableData data];
+            CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
+            const size_t limit = 8 * 1024 * 1024; // Includes metadata, as in AccessUnitReader.
+            size_t length = block ? CMBlockBufferGetDataLength(block) : 0;
+            if (!format || !length || length > limit) { fail(@"Invalid encoded video frame."); [self releaseEncoderPermit]; return; }
+            // Reserve the length prefix and timing envelope once. One pipe
+            // write usually transfers a complete frame including its headers.
+            NSMutableData *packet = [NSMutableData dataWithCapacity:20 + length];
+            packet.length = 20;
             const uint8_t startCode[] = { 0, 0, 0, 1 };
             int headerLength = 0;
             size_t parameterCount = 0;
@@ -412,8 +417,8 @@ static BOOL observeOnly = NO;
                 for (size_t index = 0; index < parameterCount; index++) {
                     const uint8_t *parameter = nil;
                     size_t length = 0;
-                    parameterStatus = hevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, index, &parameter, &length, nil, &headerLength) : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, index, &parameter, &length, nil, &headerLength);
-                    if (parameterStatus) { fail(@"Video frame has no codec parameters."); break; }
+                    parameterStatus = hevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, index, &parameter, &length, nil, nil) : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, index, &parameter, &length, nil, nil);
+                    if (parameterStatus || !parameter || !length || packet.length > limit || length > limit - packet.length) { fail(@"Video frame has invalid codec parameters."); [self releaseEncoderPermit]; return; }
                     [packet appendBytes:startCode length:sizeof(startCode)];
                     [packet appendBytes:parameter length:length];
                     if (index == 0 && !codec && length >= 4) {
@@ -422,26 +427,34 @@ static BOOL observeOnly = NO;
                     }
                 }
             }
-            CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
-            size_t length = CMBlockBufferGetDataLength(block);
-            NSMutableData *avcc = [NSMutableData dataWithLength:length];
-            if (CMBlockBufferCopyDataBytes(block, 0, length, avcc.mutableBytes)) { fail(@"Cannot read encoded video frame."); [self releaseEncoderPermit]; return; }
-            const uint8_t *bytes = avcc.bytes;
+            // Copy each NAL once, directly out of CoreMedia. This works for
+            // fragmented CMBlockBuffers and all supported AVCC header widths.
             size_t offset = 0;
             while (offset < length) {
-                if ((size_t)headerLength > length - offset) { fail(@"Video frame has a truncated NAL header."); break; }
+                uint8_t header[4];
+                if ((size_t)headerLength > length - offset || CMBlockBufferCopyDataBytes(block, offset, headerLength, header)) {
+                    fail(@"Video frame has a truncated NAL header."); break;
+                }
                 uint32_t nalLength = 0;
-                for (int index = 0; index < headerLength; index++) nalLength = (nalLength << 8) | bytes[offset + index];
+                for (int index = 0; index < headerLength; index++) nalLength = (nalLength << 8) | header[index];
                 offset += headerLength;
-                if (!nalLength || nalLength > length - offset) { fail(@"Video frame has invalid NAL framing."); break; }
+                if (!nalLength || nalLength > length - offset || packet.length > limit || nalLength > limit - packet.length) {
+                    fail(@"Video frame has invalid NAL framing."); break;
+                }
                 [packet appendBytes:startCode length:sizeof(startCode)];
-                [packet appendBytes:bytes + offset length:nalLength];
+                NSUInteger start = packet.length;
+                [packet increaseLengthBy:nalLength];
+                if (CMBlockBufferCopyDataBytes(block, offset, nalLength, (uint8_t *)packet.mutableBytes + start)) {
+                    fail(@"Cannot read encoded video frame."); break;
+                }
                 offset += nalLength;
             }
-            if (!stopping && packet.length) {
-                uint32_t recordLength = CFSwapInt32HostToBig((uint32_t)packet.length + 16);
+            if (!stopping) {
+                uint32_t recordLength = CFSwapInt32HostToBig((uint32_t)packet.length - 4);
                 uint64_t identity[] = { CFSwapInt64HostToBig(capture->id), CFSwapInt64HostToBig(capture->capturedAtUnixMs) };
-                if (writeBytes(&recordLength, sizeof(recordLength)) && writeBytes(identity, sizeof(identity)) && writeBytes(packet.bytes, packet.length)) emittedFrames++;
+                memcpy(packet.mutableBytes, &recordLength, sizeof(recordLength));
+                memcpy((uint8_t *)packet.mutableBytes + sizeof(recordLength), identity, sizeof(identity));
+                if (writeBytes(packet.bytes, packet.length)) emittedFrames++;
             }
             [self releaseEncoderPermit];
         }
@@ -452,7 +465,7 @@ static BOOL observeOnly = NO;
 - (CGPoint)surfacePointForX:(double)x y:(double)y {
     x = fmin(1, fmax(0, x));
     y = fmin(1, fmax(0, y));
-    switch (atomic_load(&touchOrientation)) {
+    switch (gestureOrientation) {
         case 2: return CGPointMake(1 - x, 1 - y);
         case 3: return CGPointMake(y, 1 - x);
         case 4: return CGPointMake(1 - y, x);
@@ -473,24 +486,91 @@ static BOOL observeOnly = NO;
     return YES;
 }
 
-- (BOOL)touchPhase:(char)phase x:(double)x y:(double)y {
-    BOOL down = phase == 'd' || phase == 'm';
-    if (!hidClient || (!down && !touching)) return NO;
-    CGPoint point = [self surfacePointForX:x y:y];
-    BOOL delivered = [self sendHID:touchMessage(mouseMessage, point, CGSizeMake(atomic_load(&surfaceWidth), atomic_load(&surfaceHeight)), down)];
-    // A rejected or timed-out release may leave a finger held. Keep cleanup
-    // armed until a release is acknowledged; uncertain downs also need cleanup.
+- (BOOL)sendContactDown:(BOOL)down paired:(BOOL)two {
+    CGSize size = CGSizeMake(atomic_load(&surfaceWidth), atomic_load(&surfaceHeight));
+    if (!hidClient || !size.width || !size.height) return NO;
+    CGPoint first = CGPointMake(touchPoint.x * size.width, touchPoint.y * size.height);
+    CGPoint second = CGPointMake(secondPoint.x * size.width, secondPoint.y * size.height);
+    if (down && !touching) {
+        // Preserve the origin through the drag. UIKit can then distinguish
+        // side-edge navigation from a regular pan beginning inside the app.
+        CGFloat inset = MIN(size.width, size.height) * 0.02;
+        touchEdge = two ? 0 : first.x <= inset ? 1 : first.x >= size.width - inset ? 2 : 0;
+    }
+    // Without a dragged event, SimulatorKit lifts both and starts a new
+    // primary contact when the second finger leaves. It only accepts a drag
+    // 16 ms after its previous sample. Pace just that transition.
+    BOOL leaving = down && touching && paired && !two;
+    if (leaving) mach_wait_until(nextDragAt);
+    IndigoMessage *message = mouseMessage(&first, two ? &second : NULL, IndigoDigitizerTarget, !down ? 2 : leaving ? 6 : 1, size, touchEdge);
+    if (two) nextDragAt = afterMilliseconds(mach_absolute_time(), 16);
+    BOOL delivered = [self sendHID:message];
+    if (delivered) paired = down && two;
+    else if (two) paired = YES;
+    // Uncertain downs and failed releases both require cleanup.
     touching = down || (touching && !delivered);
-    touchPoint = point;
     return delivered;
 }
 
-- (void)pressHome {
-    if (!hidClient) return;
+- (BOOL)releaseContact {
+    return !touching || [self sendContactDown:NO paired:paired];
+}
+
+- (BOOL)touchPhase:(char)phase x:(double)x y:(double)y second:(CGPoint *)second {
+    if (phase == 'c') return [self releaseContact];
+    if (phase == 'd' ? touching : !touching) return NO;
+    uint32_t current = atomic_load(&touchOrientation);
+    if (phase == 'd') gestureOrientation = current;
+    if (current != gestureOrientation || (phase == 'u' && paired != (second != NULL))) return NO;
+    touchPoint = [self surfacePointForX:x y:y];
+    if (second) secondPoint = [self surfacePointForX:second->x y:second->y];
+    return [self sendContactDown:phase != 'u' paired:second != NULL];
+}
+
+- (BOOL)touchPhase:(char)phase x:(double)x y:(double)y {
+    return [self touchPhase:phase x:x y:y second:NULL];
+}
+
+- (BOOL)pressHome {
+    if (!hidClient || touching) return NO;
     // Consumer-control Menu is the simulator's Home button on Face ID and Touch ID devices.
-    [self sendHID:hidMessage(IndigoDigitizerTarget, 0x0c, 0x40, 1)];
+    BOOL down = [self sendHID:hidMessage(IndigoDigitizerTarget, 0x0c, 0x40, 1)];
     usleep(40000);
-    [self sendHID:hidMessage(IndigoDigitizerTarget, 0x0c, 0x40, 2)];
+    return [self sendHID:hidMessage(IndigoDigitizerTarget, 0x0c, 0x40, 2)] && down;
+}
+
+- (BOOL)sendKey:(uint32_t)usage down:(BOOL)down {
+    // Use keyboard page 7 on the same HID target as Home. On a fresh,
+    // headless device the legacy keyboard target acknowledges keys that
+    // UIKit never receives until a hardware keyboard has been attached.
+    return [self sendHID:hidMessage(IndigoDigitizerTarget, 0x07, usage, down ? 1 : 2)];
+}
+
+- (BOOL)pressKey:(uint32_t)usage modifiers:(uint32_t)mask {
+    if (!hidClient || touching) return NO;
+    // USB keyboard usages E0–E3 are left Control, Shift, Option and Command.
+    uint32_t pressed[5];
+    int count = 0;
+    BOOL success = YES;
+    for (int bit = 0; bit < 4 && success; bit++) {
+        if (mask & (1u << bit)) {
+            pressed[count++] = 0xe0 + bit;
+            success = [self sendKey:0xe0 + bit down:YES];
+        }
+    }
+    if (success) {
+        pressed[count++] = usage;
+        success = [self sendKey:usage down:YES];
+    }
+    // Always release attempted downs, even if an earlier acknowledgment failed.
+    while (count) {
+        uint32_t key = pressed[--count];
+        if (![self sendKey:key down:NO]) {
+            success = NO;
+            [self sendKey:key down:NO];
+        }
+    }
+    return success;
 }
 
 - (void)checkSettling:(uint64_t)request quietMs:(double)quietMs deadline:(uint64_t)deadline started:(uint64_t)started {
@@ -505,43 +585,100 @@ static BOOL observeOnly = NO;
     });
 }
 
+- (void)completeInput:(uint64_t)request success:(BOOL)success {
+    // An uncertain release keeps cleanup armed. Release before the caller
+    // can start another gesture. Stop the channel if even cleanup fails.
+    BOOL stuck = !success && ![self releaseContact];
+    diagnostic(@{@"event": @"input-complete", @"requestId": @(request), @"success": @(success)});
+    if (stuck) fail(@"The simulator did not release the active touch.");
+}
+
+// Schedule each hold and inter-tap gap from the previous HID completion.
+// Keeping the serial queue free lets a viewer interrupt either immediately.
+- (void)tapStep:(uint64_t)request x:(double)x y:(double)y count:(int)count hold:(int64_t)hold {
+    pendingTap = nil;
+    if (stopping) return;
+    BOOL down = !touching;
+    BOOL success = [self touchPhase:down ? 'd' : 'u' x:x y:y];
+    if (!down) count--;
+    if (!success || count == 0) {
+        [self completeInput:request success:success];
+        return;
+    }
+    __weak SimulatorStream *weakSelf = self;
+    pendingTap = dispatch_block_create(0, ^{
+        @autoreleasepool { [weakSelf tapStep:request x:x y:y count:count hold:hold]; }
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, down ? hold : 80 * NSEC_PER_MSEC), inputQueue, pendingTap);
+}
+
+- (void)cancelTap {
+    if (pendingTap) dispatch_block_cancel(pendingTap);
+    pendingTap = nil;
+}
+
 - (void)command:(const char *)line {
     char phase = 0;
     double x = NAN, y = NAN;
     uint64_t request;
     double quietMs, budgetMs, duration;
     int count;
+    uint32_t usage, modifiers;
+    CGPoint second;
     if (!strcmp(line, "k")) {
         dispatch_async(queue, ^{ self->forceKeyFrame = YES; [self encodeLatestFrame]; });
+    } else if (!strncmp(line, "resize ", 7)) {
+        char *end;
+        long edge = strtol(line + 7, &end, 10);
+        if (*end || edge < 320 || edge > 8192) {
+            diagnostic(@{@"event": @"error", @"message": @"Invalid simulator video size."});
+            return;
+        }
+        dispatch_async(queue, ^{
+            self->maxDimension = edge;
+            self->forceKeyFrame = YES;
+            [self encodeLatestFrame];
+        });
     } else if (sscanf(line, "s %llu %lf %lf", &request, &quietMs, &budgetMs) == 3 && quietMs > 0 && budgetMs >= quietMs && budgetMs <= 10000) {
         dispatch_async(queue, ^{
             uint64_t started = mach_absolute_time();
-            static mach_timebase_info_data_t base;
-            if (!base.denom) mach_timebase_info(&base);
-            uint64_t deadline = started + (uint64_t)(budgetMs * 1e6 * base.denom / base.numer);
+            uint64_t deadline = afterMilliseconds(started, budgetMs);
             [self checkSettling:request quietMs:quietMs deadline:deadline started:started];
         });
     } else if (sscanf(line, "tap %llu %lf %lf %d %lf", &request, &x, &y, &count, &duration) == 5 && isfinite(x) && isfinite(y) && x >= 0 && x < 1 && y >= 0 && y < 1 && count >= 1 && count <= 2 && duration >= 0.05 && duration <= 5) {
-        BOOL success = YES;
-        for (int index = 0; index < count; index++) {
-            BOOL down = [self touchPhase:'d' x:x y:y];
-            usleep((useconds_t)(duration * 1000000));
-            BOOL up = [self touchPhase:'u' x:x y:y];
-            success = success && down && up;
-            if (!success) break;
-            if (index + 1 < count) usleep(80000);
-        }
-        diagnostic(@{@"event": @"input-complete", @"requestId": @(request), @"success": @(success)});
+        if (touching || pendingTap) [self completeInput:request success:NO];
+        else [self tapStep:request x:x y:y count:count hold:(int64_t)(duration * NSEC_PER_SEC)];
+    } else if (sscanf(line, "key %llu %u %u", &request, &usage, &modifiers) == 3 && usage > 0 && usage < 0xe0 && modifiers <= 15) {
+        BOOL success = [self pressKey:usage modifiers:modifiers];
+        [self completeInput:request success:success];
+    } else if (sscanf(line, "reset %llu", &request) == 1) {
+        [self cancelTap];
+        BOOL success = [self releaseContact];
+        batchFailed = NO;
+        [self completeInput:request success:success];
+    } else if (sscanf(line, "ack %llu", &request) == 1) {
+        // One completion per paced batch. A failed move must not be hidden by
+        // an accepted release, or leave the next command with a stuck finger.
+        [self completeInput:request success:!batchFailed];
+        batchFailed = NO;
     } else if (!strcmp(line, "home")) {
-        [self pressHome];
-    } else if (sscanf(line, "t %c %lf %lf", &phase, &x, &y) == 3 && phase && strchr("dmuc", phase) && isfinite(x) && isfinite(y)) {
-        [self touchPhase:phase x:x y:y];
+        if (!batchFailed) batchFailed = ![self pressHome];
+    } else if (((count = sscanf(line, "t %c %lf %lf %lf %lf", &phase, &x, &y, &second.x, &second.y)) == 3 || count == 5)
+               && phase && strchr("dmuc", phase) && isfinite(x) && isfinite(y)
+               && (count == 3 || (isfinite(second.x) && isfinite(second.y)))) {
+        if (!batchFailed && ![self touchPhase:phase x:x y:y second:count == 5 ? &second : NULL]) {
+            // A scripted path can have seconds left before its final ack.
+            // Do not hold a failed contact for the rest of the gesture.
+            batchFailed = YES;
+            if (![self releaseContact]) fail(@"The simulator did not release the active touch.");
+        }
     } else {
+        batchFailed = YES;
         diagnostic(@{@"event": @"input-error", @"message": @"Unknown simulator input command."});
     }
 }
 
-/** Standard input carries recovery, settling, acknowledged taps, Home, and paced touches. */
+/** Standard input carries display updates, settling and simulator input. */
 - (void)readCommands {
     __weak SimulatorStream *weakSelf = self;
     [NSThread detachNewThreadWithBlock:^{
@@ -551,9 +688,10 @@ static BOOL observeOnly = NO;
             SimulatorStream *strongSelf = weakSelf;
             if (!strongSelf) return;
             char *command = line;
-            dispatch_sync(strongSelf->inputQueue, ^{ if (!stopping) [strongSelf command:command]; });
+            dispatch_sync(strongSelf->inputQueue, ^{ @autoreleasepool { if (!stopping) [strongSelf command:command]; } });
         }
-        if (observeOnly) stopping = 1;
+        // EOF also occurs when the parent exits while a finger is held.
+        stopping = 1;
     }];
 }
 
@@ -563,7 +701,8 @@ static BOOL observeOnly = NO;
     if (screen && registration) ((void(*)(id, SEL, id))objc_msgSend)(screen, sel_registerName("unregisterScreenCallbacksWithUUID:"), registration);
     // A finger left down would stay pressed in the simulator after this client disconnects.
     if (inputQueue) dispatch_sync(inputQueue, ^{
-        if (self->touching && self->hidClient) [self sendHID:touchMessage(self->mouseMessage, self->touchPoint, CGSizeMake(atomic_load(&self->surfaceWidth), atomic_load(&self->surfaceHeight)), NO)];
+        [self cancelTap];
+        [self releaseContact];
         self->touching = NO;
         self->hidClient = nil;
     });
@@ -604,8 +743,11 @@ static int convertImage(NSString *input, NSString *output, NSInteger maxEdge) {
 
 }
 
+#import "DeviceOps.h"
+
 int main(int argc, char **argv) {
     @autoreleasepool {
+        if (argc >= 2 && !strcmp(argv[1], "--device-ops")) return deviceOperations(argc, argv);
         if (argc == 5 && !strcmp(argv[1], "--convert-image")) {
             NSInteger maxEdge = [@(argv[4]) integerValue];
             if (maxEdge < 1 || maxEdge > 8192) return 2;

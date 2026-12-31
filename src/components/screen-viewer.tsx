@@ -1,19 +1,19 @@
-import { memo, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { House, ImagePlus, Keyboard, ListTree, LoaderCircle, LockKeyhole, RotateCw, ScanEye, Send, SlidersHorizontal, X } from "lucide-react";
+import { memo, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import { keyboardTextLimit } from "../keyboard-schema.js";
+import { LoaderCircle, Send, X } from "lucide-react";
 import { Button } from "./ui/button.js";
-import { InputGroup, InputGroupAddon, InputGroupInput } from "./ui/input-group.js";
-import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip.js";
 import { DeviceChooser, deviceForm } from "./device-picker.js";
-import { attachScreen, initializeViewer, performAction, retryVideo, rotateDevice, type ViewerState } from "../viewer-controller.js";
-import { elementAtPoint, screenElementRect } from "../screen-mapping.js";
+import { dismissNotice, initializeViewer, performAction, retryInput, retryVideo, type ViewerState } from "../viewer-controller.js";
+import { elementAtPoint, screenElementRect, screenToDevicePoint } from "../screen-mapping.js";
 import type { ScreenElement } from "../elements.js";
 import type { DeviceActivity } from "../shared.js";
+import type { Viewport } from "./viewport.js";
 
-export type Panel = "elements" | "appearance";
-
+export type Panel = "elements" | "appearance" | "tools";
+type Size = { width: number; height: number };
 const percent = (value: number, total: number) => `${value / total * 100}%`;
 
-function ActivityMark({ activity, bounds }: { activity: DeviceActivity; bounds: { width: number; height: number } }) {
+function ActivityMark({ activity, bounds }: { activity: DeviceActivity; bounds: Size }) {
   if (!activity.point) return null;
   if (activity.to) {
     return <svg className="activity-swipe" viewBox={`0 0 ${bounds.width} ${bounds.height}`} preserveAspectRatio="none" aria-hidden="true">
@@ -24,112 +24,128 @@ function ActivityMark({ activity, bounds }: { activity: DeviceActivity; bounds: 
   return <span className="activity-tap" style={{ left: percent(activity.point.x, bounds.width), top: percent(activity.point.y, bounds.height) }} aria-hidden="true" />;
 }
 
-// The decoder owns image/canvas pixels; React owns the overlays.
-const ScreenSurface = memo(function ScreenSurface({ state, elements, highlight, agentView, inspecting, mappingReady, onHover }: {
-  state: ViewerState; elements: ScreenElement[]; highlight?: ScreenElement; agentView: boolean; inspecting: boolean; mappingReady: boolean; onHover: (element?: ScreenElement) => void;
+// Keep small labels legible at the actual displayed size. The full list remains
+// available in Elements, including labels that cannot fit in their own boxes.
+const AgentView = memo(function AgentView({ elements, bounds, frame }: {
+  elements: ScreenElement[]; bounds: Size; frame: RefObject<HTMLDivElement | null>;
 }) {
-  const screen = useRef<HTMLImageElement>(null);
-  const canvas = useRef<HTMLCanvasElement>(null);
-  const frame = useRef<HTMLDivElement>(null);
-  const gesture = useRef<HTMLSpanElement>(null);
+  const [size, setSize] = useState({ width: 0, height: 0 });
   useEffect(() => {
-    const attachment = initializeViewer({ root: document.getElementById("root")!, screen: screen.current!, canvas: canvas.current!, frame: frame.current!, gesture: gesture.current! });
-    return attachment.dispose;
-  }, []);
-  const bounds = state.capture?.coordinateSpace;
-  const shape = state.videoDimensions ?? bounds;
-  const rect = highlight && bounds && mappingReady ? screenElementRect(highlight.frame, bounds) : undefined;
-  const hover = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (!agentView || !bounds || !mappingReady || event.pointerType !== "mouse" || event.buttons) return;
-    const area = event.currentTarget.getBoundingClientRect();
-    onHover(elementAtPoint(elements, { x: (event.clientX - area.left) / area.width * bounds.width, y: (event.clientY - area.top) / area.height * bounds.height }));
-  };
-  return <div id="screen-frame" className="screen-frame" data-form={deviceForm(state.session?.device)} data-orientation={shape && shape.width > shape.height ? "landscape" : "portrait"} data-inspecting={inspecting} data-busy={state.busy && !state.liveInput} ref={frame} hidden onPointerMove={hover} onPointerLeave={() => { if (agentView) onHover(undefined); }}>
-    <img id="screen" ref={screen} alt="Connected Apple device screen" draggable={false} />
-    <canvas id="screen-video" ref={canvas} aria-label="Live device screen" hidden />
-    {agentView && bounds && mappingReady && <div className="agent-view" aria-hidden="true">
-      {elements.map(element => {
-        const box = screenElementRect(element.frame, bounds);
-        return box && <span key={element.ref} className="agent-box" style={{ left: `${box.x}%`, top: `${box.y}%`, width: `${box.width}%`, height: `${box.height}%` }}><span className="agent-ref">{element.ref}</span></span>;
-      })}
-    </div>}
-    {rect && <div className="element-highlight" data-testid="element-highlight" style={{ left: `${rect.x}%`, top: `${rect.y}%`, width: `${rect.width}%`, height: `${rect.height}%` }} aria-hidden="true" />}
-    {state.activity && bounds && mappingReady && <ActivityMark key={state.activity.id} activity={state.activity} bounds={bounds} />}
-    <span id="gesture-mark" className="gesture-mark" ref={gesture} hidden />
-  </div>;
+    const observer = new ResizeObserver(([entry]) => setSize({ width: entry.contentRect.width, height: entry.contentRect.height }));
+    observer.observe(frame.current!);
+    return () => observer.disconnect();
+  }, [frame]);
+  const boxes = useMemo(() => {
+    const labels: { x: number; y: number; width: number }[] = [];
+    const priority = (item: ScreenElement) => item.focused ? 0 : item.disabled || /^(StaticText|Image|Other|NavigationBar)$/.test(item.role) ? 2 : 1;
+    return [...elements].sort((a, b) => priority(a) - priority(b)).map(element => {
+      const box = screenElementRect(element.frame, bounds);
+      if (!box) return;
+      const x = box.x * size.width / 100, y = box.y * size.height / 100;
+      const width = 6 + element.ref.length * 7;
+      // Keep the center of each key and control unobscured.
+      const fits = box.width * size.width / 100 >= 2 * width && box.height * size.height / 100 >= 32
+        && !labels.some(label => Math.abs(y - label.y) < 17 && x < label.x + label.width + 2 && label.x < x + width + 2);
+      if (fits) labels.push({ x, y, width });
+      return <span key={element.ref} className="agent-box" style={{ left: `${box.x}%`, top: `${box.y}%`, width: `${box.width}%`, height: `${box.height}%` }}>
+        {fits && <span className="agent-ref" style={{ width }}>{element.ref}</span>}
+      </span>;
+    });
+  }, [elements, bounds.width, bounds.height, size]);
+  return <div className="agent-view" aria-hidden="true">{boxes}</div>;
 });
-
-function DockButton({ label, pressed, disabled, onClick, children, id }: { label: string; pressed?: boolean; disabled?: boolean; onClick: () => void; children: React.ReactNode; id?: string }) {
-  return <Tooltip><TooltipTrigger asChild>
-    <Button id={id} variant="ghost" size="icon" className="control-button" aria-label={label} aria-pressed={pressed} disabled={disabled} onClick={onClick}>{children}</Button>
-  </TooltipTrigger><TooltipContent>{label}</TooltipContent></Tooltip>;
-}
 
 function TypeBar({ state, onClose }: { state: ViewerState; onClose: () => void }) {
   const [text, setText] = useState("");
-  const disabled = !state.session || state.busy || state.ended;
+  const disabled = !state.inputReady || state.busy;
   async function send(event: React.FormEvent) {
     event.preventDefault();
     if (!text || disabled) return;
     const submitted = text;
     if (await performAction({ type: "type", text: submitted })) setText(current => current === submitted ? "" : current);
   }
-  return <form className="type-bar" onSubmit={event => void send(event)} onKeyDown={event => { if (event.key === "Escape") onClose(); }}>
-    <InputGroup>
-      <InputGroupAddon><Keyboard /></InputGroupAddon>
-      <InputGroupInput id="type-text" autoFocus placeholder={`Type on ${state.session?.device.name ?? "the device"}…`} aria-label="Text to type on the device" value={text} disabled={disabled} autoComplete="off" maxLength={10000} onChange={event => setText(event.target.value)} />
-    </InputGroup>
-    <Button type="submit" size="sm" disabled={disabled || !text}><Send data-icon="inline-start" />Send</Button>
+  return <form className="type-bar" onSubmit={event => void send(event)} onKeyDown={event => {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === "Escape") onClose();
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); event.currentTarget.requestSubmit(); }
+  }}>
+    <textarea id="type-text" autoFocus rows={2} placeholder="Type text" aria-label="Text to type on the device" value={text} autoComplete="off" maxLength={keyboardTextLimit} onChange={event => setText(event.target.value)} />
+    <Button type="submit" size="sm" disabled={disabled || !text} title="Send (⌘Enter)"><Send />Send</Button>
     <Button type="button" variant="ghost" size="icon-sm" aria-label="Close keyboard" onClick={onClose}><X /></Button>
   </form>;
 }
 
-/** Problems and the hovered element float over the stage instead of taking a row from the device. */
-function StageNotice({ state, hovered }: { state: ViewerState; hovered?: ScreenElement }) {
-  if (state.videoError) return <p className="stage-notice" data-tone="error" role="alert">{state.videoMessage}<Button variant="link" size="xs" className="stage-notice-action" onClick={retryVideo}>Retry</Button></p>;
-  if (state.noticeError) return <p className="stage-notice" data-tone="error" role="alert">{state.notice}</p>;
-  if (hovered) return <p className="stage-notice"><span className="ref-badge">{hovered.ref}</span>{hovered.role}{hovered.label ? ` “${hovered.label}”` : ""}</p>;
-  return null;
+function Notices({ state, viewport }: { state: ViewerState; viewport: Viewport }) {
+  const stills = state.liveEnabled && (state.videoError || state.session?.device.kind === "device");
+  const progress = state.busy && !state.noticeError ? state.notice : state.refreshing ? "Refreshing screen…" : undefined;
+  const video = state.videoRetrying ? "Reconnecting video…" : state.videoError ? "Video unavailable" : "Screenshots";
+  return <div className="notices">
+    {state.targetsMoving && <div role="status">Checking controls while the screen moves…</div>}
+    {stills && <div id={state.videoError ? "video-error" : undefined}>
+      <span title={state.videoMessage + " Shift-click to double tap."}>
+        <span role="status">{video}{progress && ` · ${progress}`}</span>
+        {state.capture && <time dateTime={state.capture.capturedAt}> · Updated {new Date(state.capture.capturedAt).toLocaleTimeString()}</time>}
+      </span>
+      {state.videoError && !state.videoRetrying && typeof VideoDecoder !== "undefined" && typeof EncodedVideoChunk !== "undefined" && <button id="retry-video" onClick={retryVideo}>Retry video</button>}
+    </div>}
+    {state.inputError && state.liveEnabled && <div id="input-error" role="status">
+      <span title={state.inputError + " Shift-click to double tap."}>Using slower input</span>
+      {!state.videoError && !state.videoRetrying && state.inputReady && <button id="retry-input" onClick={retryInput}>Retry input</button>}
+    </div>}
+    {viewport.sizeError && <div className="action-error" role="alert">
+      <span>{viewport.sizeError}</span>
+      <button aria-label="Dismiss size error" onClick={viewport.dismissSizeError}><X /></button>
+    </div>}
+    {state.noticeError && state.notice !== state.inputError && state.notice !== state.videoMessage && <div className="action-error" role="alert">
+      <span>{state.notice}</span>
+      <button aria-label="Dismiss error" onClick={dismissNotice}><X /></button>
+    </div>}
+  </div>;
 }
 
-/** Hardware buttons, then the developer's views; placed in the top bar on wide layouts and a bottom dock otherwise. */
-export function DeviceControls({ state, typing, agentView, panel, onTyping, onAgentView, onPanel }: {
-  state: ViewerState; typing: boolean; agentView: boolean; panel?: Panel;
-  onTyping: (value: boolean) => void; onAgentView: (value: boolean) => void; onPanel: (panel?: Panel) => void;
+export function ScreenViewer({ state, viewport, elements, highlight, hovered, agentView, inspecting, typing, onHover, onTyping }: {
+  state: ViewerState; viewport: Viewport; elements: ScreenElement[]; highlight?: ScreenElement; hovered?: ScreenElement;
+  agentView: boolean; inspecting: boolean; typing: boolean;
+  onHover: (element?: ScreenElement) => void; onTyping: (value: boolean) => void;
 }) {
-  const connected = Boolean(state.session);
-  const disabled = !connected || state.busy || state.ended;
-  return <nav className="controls" aria-label="Device controls">
-    <div className="controls-group">
-      <DockButton id="home" label="Home" disabled={state.ended || (!state.liveInput && disabled)} onClick={() => void performAction({ type: "button", button: "home" })}><House /></DockButton>
-      <DockButton id="lock" label="Lock" disabled={disabled} onClick={() => void performAction({ type: "button", button: "lock" })}><LockKeyhole /></DockButton>
-      <DockButton id="rotate" label="Rotate" disabled={disabled} onClick={rotateDevice}><RotateCw /></DockButton>
-      <DockButton id="keyboard" label="Type text" pressed={typing} disabled={disabled && !typing} onClick={() => onTyping(!typing)}><Keyboard /></DockButton>
-    </div>
-    <div className="controls-group">
-      <DockButton id="agent-view" label={agentView ? "Hide what the agent sees" : "Show what the agent sees"} pressed={agentView} disabled={!connected || state.ended} onClick={() => onAgentView(!agentView)}><ScanEye /></DockButton>
-      <DockButton id="show-elements" label="Elements" pressed={panel === "elements"} disabled={!connected} onClick={() => onPanel(panel === "elements" ? undefined : "elements")}><ListTree /></DockButton>
-      <DockButton id="show-appearance" label="Appearance and accessibility settings" pressed={panel === "appearance"} disabled={!connected} onClick={() => onPanel(panel === "appearance" ? undefined : "appearance")}><SlidersHorizontal /></DockButton>
-      <DockButton id="attach" label={state.attached ? state.attachmentStatus : state.contextEnabled ? "Attach screen to your next message" : state.attachmentStatus} pressed={state.attached} disabled={disabled || !state.capture || !state.contextEnabled} onClick={() => void attachScreen()}><ImagePlus /></DockButton>
-    </div>
-  </nav>;
-}
-
-export function ScreenViewer({ state, elements, highlight, hovered, agentView, inspecting, mappingReady, typing, dock, onHover, onTyping }: {
-  state: ViewerState; elements: ScreenElement[]; highlight?: ScreenElement; hovered?: ScreenElement; agentView: boolean; inspecting: boolean; mappingReady: boolean;
-  typing: boolean; dock?: React.ReactNode; onHover: (element?: ScreenElement) => void; onTyping: (value: boolean) => void;
-}) {
-  const connected = Boolean(state.session);
-  const showScreen = Boolean(state.capture || state.videoReady);
+  const { stage, frame, logical: bounds, shape, pan, style, atFit, setPan } = viewport;
+  const screen = useRef<HTMLImageElement>(null);
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const gesture = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const attachment = initializeViewer({ root: document.getElementById("root")!, screen: screen.current!, canvas: canvas.current!, frame: frame.current!, gesture: gesture.current! });
+    return attachment.dispose;
+  }, [frame]);
+  const device = state.session?.device;
+  const rect = highlight && bounds && state.targetsReady ? screenElementRect(highlight.frame, bounds) : undefined;
+  function hover(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!agentView || pan || !bounds || !state.targetsReady || event.pointerType !== "mouse" || event.buttons) return;
+    const point = screenToDevicePoint({ x: event.clientX, y: event.clientY }, event.currentTarget.getBoundingClientRect(), bounds);
+    onHover(point && elementAtPoint(elements, point));
+  }
   return <section className="viewer" aria-label="Device screen">
-    <div className="stage" id="viewport" data-mode={connected ? "device" : "choose"}>
-      {!connected && <DeviceChooser state={state} />}
-      {connected && !showScreen && <div className="screen-placeholder" data-form={deviceForm(state.session?.device)} aria-label={state.notice}><LoaderCircle className="animate-spin" aria-hidden="true" /><span>{state.notice}</span></div>}
-      <ScreenSurface state={state} elements={elements} highlight={highlight} agentView={agentView} inspecting={inspecting} mappingReady={mappingReady} onHover={onHover} />
-      {connected && <StageNotice state={state} hovered={agentView ? hovered : undefined} />}
-      {state.activity && connected && <p key={state.activity.id} className="activity-caption" role="status">{state.activity.ref && <span className="ref-badge">{state.activity.ref}</span>}{state.activity.summary}</p>}
+    {device && <Notices state={state} viewport={viewport} />}
+    <div className="stage" id="viewport" ref={stage} data-mode={device ? "device" : "choose"} onKeyDown={event => { if (event.key === "Escape") setPan(false); }}>
+      {!device && <DeviceChooser state={state} />}
+      {device && !state.capture && !state.videoReady && <div className="screen-placeholder" role="status"><LoaderCircle className="animate-spin" /><span>{state.notice}</span></div>}
+      <div id="screen-frame" className="screen-frame" ref={frame} hidden tabIndex={0} style={style}
+        aria-label={pan ? "Pan view. Use the arrow keys to move. Escape to leave." : device?.kind === "simulator" && state.inputReady ? "Simulator. Type to send keys. Escape to leave." : "Device screen"}
+        data-form={deviceForm(device)} data-orientation={shape && shape.width > shape.height ? "landscape" : "portrait"}
+        data-inspecting={inspecting} data-busy={state.busy && !state.liveInput} data-pan={pan} data-zoomed={!atFit}
+        data-input-ready={state.inputReady} data-live-input={state.liveInput} data-targets-ready={state.targetsReady}
+        onPointerMove={hover} onPointerLeave={() => { if (agentView) onHover(undefined); }}>
+        <img id="screen" ref={screen} alt="Connected Apple device screen" draggable={false} />
+        <canvas id="screen-video" ref={canvas} aria-label="Live device screen" hidden />
+        <textarea className="screen-keyboard" aria-label="Type on simulator, Escape to leave" autoComplete="off" autoCapitalize="off" spellCheck={false} tabIndex={-1} />
+        {agentView && bounds && state.targetsReady && <AgentView frame={frame} elements={elements} bounds={bounds} />}
+        {rect && <div className="element-highlight" data-testid="element-highlight" style={{ left: `${rect.x}%`, top: `${rect.y}%`, width: `${rect.width}%`, height: `${rect.height}%` }} aria-hidden="true" />}
+        {state.activity && bounds && state.liveEnabled && <ActivityMark key={state.activity.id} activity={state.activity} bounds={bounds} />}
+        <span id="gesture-mark" className="gesture-mark" ref={gesture} hidden />
+      </div>
+      {device && pan && <button className="moving-view" onClick={() => setPan(false)}>Done panning</button>}
+      {device && agentView && !pan && hovered && rect && <p className="stage-notice" data-bottom={rect.y < 50}><span className="ref-badge">{hovered.ref}</span><span>{hovered.label || hovered.placeholder || hovered.identifier || hovered.role}</span></p>}
+      {state.activity && device && state.liveEnabled && <p key={state.activity.id} className="activity-caption" role="status">{state.activity.ref && <span className="ref-badge">{state.activity.ref}</span>}{state.activity.summary}</p>}
     </div>
-    {connected && typing && <TypeBar state={state} onClose={() => onTyping(false)} />}
-    {connected && dock && <div className="dock">{dock}</div>}
+    {device && typing && <TypeBar key={state.session?.id} state={state} onClose={() => onTyping(false)} />}
   </section>;
 }

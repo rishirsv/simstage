@@ -1,7 +1,27 @@
 import type { Rect, ScreenElement } from "./elements.js";
+import type { DeviceOperationResult } from "./device-ops-shared.js";
 
 type Point = { x: number; y: number };
 type Bounds = { width: number; height: number };
+
+export type ViewerDisplay = Bounds & { availLeft?: number; availTop?: number; dpr: number };
+
+/** Desktop coordinates are Mac points. The browser's available origin can be
+ * inside a display's frame because the menu bar or Dock occupies an edge. */
+export function physicalScale(displays: DeviceOperationResult["displays"], screen: ViewerDisplay) {
+  const { width, height, availLeft, availTop, dpr } = screen;
+  if (!Array.isArray(displays) || !displays.length || !displays.every(d => d && [d.x, d.y, d.width, d.height].every(Number.isFinite) && d.width > 0 && d.height > 0)) {
+    throw new Error("This Mac did not report usable display dimensions.");
+  }
+  const sized = displays.filter(d => d.width === width && d.height === height);
+  const candidates = availLeft === undefined || availTop === undefined ? sized : (sized.length ? sized : displays).filter(d =>
+    availLeft >= d.x && availLeft < d.x + d.width && availTop >= d.y && availTop < d.y + d.height);
+  if (candidates.length !== 1) throw new Error("Could not identify this display. Move the window onto one screen and choose Physical size again.");
+  const pixels = candidates[0].pixelsPerPoint;
+  const scale = pixels / dpr;
+  if (!Number.isFinite(pixels) || pixels <= 0 || !Number.isFinite(scale) || scale <= 0) throw new Error("This display did not report a usable physical size.");
+  return scale;
+}
 
 /** CSS pixels map to logical device points, independently of screenshot scale. */
 export function screenToDevicePoint(point: Point, screen: { left: number; top: number; width: number; height: number }, bounds: Bounds): Point | undefined {

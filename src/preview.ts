@@ -25,7 +25,14 @@ export async function startPreview(hub: Hub, assetRoot: URL, options: { port?: n
         for await (const chunk of request) { body += chunk; if (body.length > 65536) throw new Error("Tool request is too large."); }
         const input = JSON.parse(body) as { name?: unknown; arguments?: unknown };
         if (typeof input.name !== "string") throw new Error("Tool name is required.");
-        const result = await callHubTool(hub, input.name, input.arguments ?? {});
+        // A keyboard batch can be waiting behind a slow accessibility read
+        // when the viewer changes focus or disconnects.
+        const pending = input.name === "device_keyboard" ? new AbortController() : undefined;
+        if (pending) {
+          if (response.destroyed) return;
+          response.once("close", () => pending.abort());
+        }
+        const result = await callHubTool(hub, input.name, input.arguments ?? {}, pending?.signal);
         response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(result));
       } catch (error) { response.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ isError: true, content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }] })); }
       return;

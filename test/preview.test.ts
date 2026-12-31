@@ -25,7 +25,7 @@ async function fixture(t: TestContext) {
   const hub = (registry: SessionRegistry): Hub => {
     starts++;
     let selected: Session | undefined;
-    const unsupported = async (): Promise<never> => { throw new Error("Unexpected device operation"); };
+    const unsupported = (): never => { throw new Error("Unexpected device operation"); };
     return {
       async status() { return { devices: selected ? [selected.device] : [], sessions: selected ? [selected] : [], warnings: [], instance: registry.instance, ...(selected ? { focus: { deviceId: selected.device.id, deviceName: selected.device.name, at: new Date().toISOString() } } : {}) }; },
       async connect(deviceId) {
@@ -33,8 +33,8 @@ async function fixture(t: TestContext) {
         selected = { id: "16764887-9da3-43ed-85d4-a372838d5a70", device: { id: deviceId, name: deviceId, kind: "simulator", platform: "iOS", runtime: "iOS 27", state: "Booted", available: true }, accessibilityEnabled: false };
         return { ...selected, origin: "new", observation: { session: selected, capturedAt: new Date().toISOString(), coordinateSpace: { width: 440, height: 956 } } };
       },
-      capture: unsupported, frame: unsupported, stream: unsupported, streamRead: unsupported, streamStop: unsupported,
-      input: unsupported, action: unsupported, settings: unsupported, disconnect: unsupported, createSimulator: unsupported,
+      capture: unsupported, frame: unsupported, stream: unsupported, streamRead: unsupported, streamResize: unsupported, streamStop: unsupported,
+      input: unsupported, keyboard: unsupported, utilities: unsupported, action: unsupported, settings: unsupported, disconnect: unsupported, createSimulator: unsupported,
       deleteSimulator: unsupported, claimSimulator: unsupported, async close() { closes++; },
     };
   };

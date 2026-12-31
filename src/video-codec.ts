@@ -9,6 +9,7 @@ function hevcCodec(sps: Uint8Array): string | undefined {
   for (const byte of sps.subarray(2)) {
     if (zeros === 2 && byte === 3) { zeros = 0; continue; }
     rbsp.push(byte);
+    if (rbsp.length === 13) break; // profile_tier_level ends here.
     zeros = byte === 0 ? Math.min(2, zeros + 1) : 0;
   }
   if (rbsp.length < 13) return undefined;
@@ -24,38 +25,51 @@ function hevcCodec(sps: Uint8Array): string | undefined {
   return `hev1.${space}${profile & 31}.${compatibility.toString(16).toUpperCase()}.${profile & 32 ? "H" : "L"}${rbsp[12]}${suffix ? `.${suffix}` : ""}`;
 }
 
-/** Access units contain in-band parameter sets on independently decodable frames. */
+/** VideoToolbox prefixes the slices of one picture with its parameter sets.
+ * Stop at the first picture header. Scanning compressed pixels for another
+ * start code costs time on both sides of the stream and tells us nothing. */
+function nextNal(data: Uint8Array, from: number) {
+  for (let index = data.indexOf(0, from); index >= 0 && index < data.length - 3; index = data.indexOf(0, index + 1)) {
+    if (data[index + 1] !== 0) continue;
+    const length = data[index + 2] === 1 ? 3 : data[index + 2] === 0 && data[index + 3] === 1 ? 4 : 0;
+    if (length && index + length < data.length) return { prefix: index, payload: index + length };
+  }
+}
+
 export function inspectVideoAccessUnit(data: Uint8Array, format: VideoCodec = "h264") {
   let keyFrame = false, hasPicture = false, hasSps = false, hasPps = false, hasVps = false;
   let codec: string | undefined;
-  const starts: Array<{ prefix: number; payload: number }> = [];
-  for (let index = data.indexOf(0); index >= 0 && index < data.length - 3; index = data.indexOf(0, index + 1)) {
-    if (data[index] !== 0 || data[index + 1] !== 0) continue;
-    const length = data[index + 2] === 1 ? 3 : data[index + 2] === 0 && data[index + 3] === 1 ? 4 : 0;
-    if (!length || index + length >= data.length) continue;
-    starts.push({ prefix: index, payload: index + length });
-    index += length - 1;
-  }
-  for (let index = 0; index < starts.length; index++) {
-    const nal = data.subarray(starts[index]!.payload, starts[index + 1]?.prefix ?? data.length);
+  let start = nextNal(data, 0);
+  while (start) {
+    const { payload } = start;
+    const type = format === "hevc" ? (data[payload]! >>> 1) & 63 : data[payload]! & 31;
     if (format === "hevc") {
-      if (nal.length < 2) continue;
-      const type = (nal[0]! >>> 1) & 63;
-      hasPicture ||= type <= 31;
-      keyFrame ||= type >= 16 && type <= 21;
-      hasVps ||= type === 32;
-      hasSps ||= type === 33;
-      hasPps ||= type === 34;
-      if (type === 33) codec = hevcCodec(nal);
-    } else {
-      const type = nal[0]! & 31;
-      hasPicture ||= type === 1 || type === 5;
-      keyFrame ||= type === 5;
-      hasPps ||= type === 8;
-      if (type === 7 && nal.length >= 4) {
-        hasSps = true;
-        codec = `avc1.${Array.from(nal.subarray(1, 4), byte => byte.toString(16).padStart(2, "0")).join("").toUpperCase()}`;
+      // An HEVC header needs a second byte carrying temporal_id_plus1.
+      if (!(data[payload + 1]! & 7)) { start = nextNal(data, payload); continue; }
+      if (type <= 31) {
+        hasPicture = true;
+        keyFrame = type >= 16 && type <= 21;
+        break;
       }
+      hasVps ||= type === 32;
+      hasPps ||= type === 34;
+    } else {
+      if (type === 1 || type === 5) {
+        hasPicture = true;
+        keyFrame = type === 5;
+        break;
+      }
+      hasPps ||= type === 8;
+    }
+    start = nextNal(data, payload);
+    if (type !== (format === "hevc" ? 33 : 7)) continue;
+    const nal = data.subarray(payload, start?.prefix ?? data.length);
+    if (format === "hevc" && nal.length >= 2) {
+      hasSps = true;
+      codec = hevcCodec(nal);
+    } else if (format === "h264" && nal.length >= 4) {
+      hasSps = true;
+      codec = `avc1.${Array.from(nal.subarray(1, 4), byte => byte.toString(16).padStart(2, "0")).join("").toUpperCase()}`;
     }
   }
   return { keyFrame, hasPicture, hasParameterSets: hasSps && hasPps && (format === "h264" || hasVps), codec };
@@ -175,18 +189,11 @@ function spsWithoutReordering(nal: Uint8Array): Uint8Array | undefined {
  * arrive. Declaring decode order releases each frame as soon as it decodes.
  */
 export function declareH264DecodeOrder(unit: Uint8Array): Uint8Array {
-  const starts: Array<{ prefix: number; payload: number }> = [];
-  for (let index = 0; index < unit.length - 3; index++) {
-    if (unit[index] !== 0 || unit[index + 1] !== 0) continue;
-    const length = unit[index + 2] === 1 ? 3 : unit[index + 2] === 0 && unit[index + 3] === 1 ? 4 : 0;
-    if (!length || index + length >= unit.length) continue;
-    starts.push({ prefix: index, payload: index + length });
-    index += length - 1;
-  }
-  for (let index = 0; index < starts.length; index++) {
-    const start = starts[index]!;
-    const end = starts[index + 1]?.prefix ?? unit.length;
-    if ((unit[start.payload]! & 31) !== 7) continue;
+  for (let start = nextNal(unit, 0); start; start = nextNal(unit, start.payload)) {
+    const type = unit[start.payload]! & 31;
+    if (type === 1 || type === 5) break;
+    if (type !== 7) continue;
+    const end = nextNal(unit, start.payload)?.prefix ?? unit.length;
     const sps = spsWithoutReordering(unit.subarray(start.payload, end));
     if (!sps) return unit;
     const output = new Uint8Array(unit.length - (end - start.payload) + sps.length);

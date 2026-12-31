@@ -1,4 +1,8 @@
 import { execFile } from 'node:child_process';
+import { DeviceOperations } from './device-ops.js';
+import type { DeviceOperation, DeviceOperationResult } from './device-ops-shared.js';
+import { sendKeyboard } from './keyboard-device.js';
+import type { KeyboardInput } from './keyboard-schema.js';
 import { version } from './version.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -9,11 +13,11 @@ import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
-import { resolveElement, summarizeHierarchy, type Rect, type ScreenElement } from './elements.js';
+import { parseHierarchy, resolveElement, summarizeHierarchy, type Rect, type ScreenElement } from './elements.js';
 import { actionSchema, settingsSchema, textSizeSchema, type Capture, type ConnectedSession, type Device, type DeviceAction, type DeviceActivity, type DeviceFocus, type DeviceSettings, type ElementTarget, type HubState, type LiveInput, type ScreenshotMode, type Session, type SessionOrigin } from './shared.js';
 import { DeviceConflictError, SessionRegistry } from './session-registry.js';
 import { SimulatorObserver } from './simulator-observer.js';
-import { SimulatorVideo, type VideoBatch, type VideoStream } from './video.js';
+import { GestureUnavailableError, SimulatorVideo, type VideoBatch, type VideoStream } from './video.js';
 
 /** Every Sim Stage session name starts with this, so another server can recognize one left by a crashed server. */
 const SESSION_LABEL = 'Sim Stage';
@@ -24,6 +28,9 @@ const XCODE_TIMEOUT_MS = 40_000;
 const BOOT_TIMEOUT_MS = 100_000;
 /** Ordinary requests return within MCP clients' common 60 s request timeout, even behind a stuck one. */
 const OPERATION_DEADLINE_MS = 55_000;
+// A cold launch can leave the previous app's scaled-down hierarchy over
+// the launch screen well past the ordinary animation settling interval.
+const APP_FOREGROUND_TIMEOUT_MS = 10_000;
 
 export interface AppleBoundary {
   command(args: string[], timeoutMs?: number): Promise<string>;
@@ -202,13 +209,25 @@ export function logicalDimensions(hierarchy: string, image?: { width: number; he
   return windows[0];
 }
 
-export function simulatorDevices(json: string): Device[] {
-  const result = JSON.parse(json) as { devices: Record<string, ObjectValue[]> };
+// Model identifiers are stable even when the device label is edited.
+function family(model: string | undefined) {
+  const name = model?.split('.').at(-1);
+  if (name?.startsWith('iPad')) return { family: 'tablet' as const };
+  if (name?.startsWith('iPhone') || name?.startsWith('iPod')) return { family: 'phone' as const };
+  if (name?.includes('Watch')) return { family: 'watch' as const };
+  if (name?.includes('TV')) return { family: 'tv' as const };
+  if (name?.includes('Vision')) return { family: 'vision' as const };
+  return {};
+}
+
+interface Inventory { devices: Record<string, ObjectValue[]>; runtimes?: ObjectValue[] }
+export function simulatorDevices(json: string | Inventory): Device[] {
+  const result: Inventory = typeof json === 'string' ? JSON.parse(json) : json;
   return Object.entries(result.devices).flatMap(([identifier, devices]) => {
     const runtime = identifier.match(/\.([A-Za-z]+)-([\d-]+)$/);
     const platform = runtime?.[1] ?? identifier;
     return devices.map((device) => ({
-      id: device.udid, name: device.name, kind: 'simulator' as const,
+      id: device.udid, name: device.name, kind: 'simulator' as const, ...family(device.deviceTypeIdentifier),
       platform, runtime: `${platform} ${runtime?.[2]?.replaceAll('-', '.') ?? ''}`.trim(),
       state: device.state, available: device.isAvailable === true,
     }));
@@ -262,7 +281,7 @@ export function physicalDevices(json: string): Device[] {
     return {
       id: hardware.udid ?? device.identifier,
       name: state.name ?? hardware.marketingName ?? device.identifier,
-      kind: 'device' as const, platform: hardware.platform ?? 'iOS',
+      kind: 'device' as const, ...family(hardware.productType ?? hardware.marketingName), platform: hardware.platform ?? 'iOS',
       runtime: `${hardware.platform ?? 'iOS'} ${version}`.trim(),
       state: connectionState,
       available: connection.pairingState === 'paired' && connectionState !== 'unavailable',
@@ -353,8 +372,10 @@ export interface CreateSimulatorOptions {
 
 export class SessionExpiredError extends Error {
   readonly code = 'SESSION_EXPIRED';
-  constructor() {
-    super('Device session expired or disconnected. Connect to the device again.');
+  constructor(cleanupError?: unknown) {
+    super(cleanupError
+      ? `Device session expired. Cleanup failed. ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`
+      : 'Device session expired or disconnected. Connect to the device again.', { cause: cleanupError });
     this.name = 'SessionExpiredError';
   }
 }
@@ -372,13 +393,14 @@ export class AppleHub {
   private closing?: Promise<void>;
   private snapshots = 0;
   private knownSimulatorIds = new Set<string>();
-  private simulatorDiscovery?: Promise<Device[]>;
+  private simulatorDiscovery?: Promise<Pick<HubState, 'devices' | 'simulatorTypes'>>;
   private physicalDiscovery?: Promise<Device[]>;
   private activityIds = 0;
   /** The last activity each video stream has delivered to its viewer. */
   private readonly activityCursors = new Map<string, { sessionId: string; delivered: number }>();
   private readonly video: SimulatorVideo;
   private readonly observer?: SimulatorObserver;
+  private readonly deviceOps = new DeviceOperations();
 
   constructor(options: AppleHubOptions = {}) {
     this.boundary = options.boundary ?? new NativeAppleBoundary();
@@ -440,6 +462,11 @@ export class AppleHub {
     }
   }
 
+  streamResize(sessionId: string, streamId: string, maxDimension: number): boolean {
+    this.videoSession(sessionId);
+    return this.video.resize(sessionId, streamId, maxDimension);
+  }
+
   async streamStop(sessionId: string, streamId: string): Promise<void> {
     this.videoSession(sessionId);
     this.video.stop(sessionId, streamId);
@@ -452,19 +479,90 @@ export class AppleHub {
   }
 
   /** Live viewer input bypasses the serial device queue, so it never waits behind an observation. */
-  async input(sessionId: string, events: LiveInput[]): Promise<void> {
+  async input(sessionId: string, events: LiveInput[], streamId?: string, sequence?: number): Promise<void> {
     const session = this.videoSession(sessionId);
     session.inputGeneration++;
     session.actionObservation = undefined;
-    this.video.input(sessionId, events);
+    await this.video.input(sessionId, events, streamId, sequence);
+  }
+
+  // Check both when queued and immediately before dispatch. Live touches can
+  // interrupt the serial queue during target resolution or a secure-field check.
+  private inputGuard(sessionId: string, viewerEdit = false) {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.closing || this.closed) throw new SessionExpiredError();
+    if (viewerEdit) {
+      session.inputGeneration++;
+      session.actionObservation = undefined;
+    }
+    const generation = session.inputGeneration;
+    const check = () => {
+      if (session.closing || this.closed) throw new SessionExpiredError();
+      if (session.inputGeneration !== generation || this.video.hasLiveGesture(sessionId))
+        throw new Error('Viewer input interrupted this action. Wait for the gesture to finish and check the screen.');
+    };
+    check();
+    return check;
+  }
+
+  async keyboard(sessionId: string, input: KeyboardInput, streamId?: string, signal?: AbortSignal): Promise<string | undefined> {
+    const checkViewer = () => {
+      signal?.throwIfAborted();
+      if (streamId && this.activityCursors.get(streamId)?.sessionId !== sessionId)
+        throw new Error('The viewer stopped before the keyboard command was sent.');
+    };
+    checkViewer();
+    const checkInput = this.inputGuard(sessionId, input.type !== 'getClipboard' && input.type !== 'sendClipboard');
+    const check = () => { checkViewer(); checkInput(); };
+    return this.serial(sessionId, async session => {
+      check();
+      this.requireSimulator(session, { simulatorOnly: true });
+      const { hierarchy } = await this.nativeCapture(session);
+      if (!hierarchy || /^\s*SecureTextField,/m.test(hierarchy))
+        throw new Error('Direct keyboard input is unavailable on a screen with secure fields.');
+      check();
+      return sendKeyboard(session.public.device.id, input, text => {
+        check();
+        return this.nativeCapture(session, { interactionCommand: keyboardCommand(text) });
+      }, (usage, modifiers) => {
+        check();
+        return this.video.key(sessionId, usage, modifiers);
+      });
+    });
+  }
+
+  async utilities(sessionId: string, operation: DeviceOperation): Promise<DeviceOperationResult> {
+    const mutatesScreen = ['set', 'restore', 'openURL', 'install'].includes(operation.type);
+    const check = mutatesScreen ? this.inputGuard(sessionId, true) : undefined;
+    return this.serial(sessionId, async session => {
+      const dispatch = () => {
+        check?.();
+        if (mutatesScreen) session.snapshot = undefined;
+        return this.deviceOps.run(session.public, operation, (args, timeout) => this.boundary.command(args, timeout), check);
+      };
+      if (operation.type !== 'set' && operation.type !== 'restore') return dispatch();
+      const deviceId = session.public.device.id;
+      return this.registry.lifecycle(deviceId, async () => {
+        // Each holder remembers its own originals. Never start a competing
+        // history, but allow the holder that made a change to restore it.
+        if (operation.type === 'set') {
+          const holders = (await this.registry.forDevice(deviceId)).flatMap(entry => entry.holders);
+          if (holders.length !== 1 || holders[0].sessionId !== sessionId)
+            throw new Error('Temporary controls require exclusive access. Disconnect other sessions on this simulator first.');
+        }
+        return dispatch();
+      });
+    }, operation.type === 'install' ? BOOT_TIMEOUT_MS : this.operationDeadlineMs);
   }
 
   private keepVideoSessionAlive(sessionId: string) {
     const session = this.sessions.get(sessionId);
     if (!session || session.closing || session.pending) return;
     clearTimeout(session.timer);
-    session.timer = setTimeout(() => { void this.disconnect(sessionId).catch(() => {}); }, this.idleTimeoutMs);
-    session.timer.unref();
+    session.timer = setTimeout(() => {
+      void this.disconnect(sessionId).catch(error => console.error(`Could not finish disconnecting idle ${session.public.device.name}.`, error));
+    }, this.idleTimeoutMs);
+    session.timer.unref?.();
   }
 
   private publicSession(session: NativeSession): Session {
@@ -482,13 +580,22 @@ export class AppleHub {
     }
   }
 
-  private discoverSimulators(): Promise<Device[]> {
+  private discoverSimulators() {
     if (this.simulatorDiscovery) return this.simulatorDiscovery;
-    const query = this.boundary.command(['simctl', 'list', 'devices', '-j']).then(simulatorDevices).then(devices => {
+    const query = this.boundary.command(['simctl', 'list', '-j']).then(json => {
+      const inventory: Inventory = JSON.parse(json);
+      const devices = simulatorDevices(inventory);
+      const types = new Map<string, string[]>();
+      for (const runtime of (inventory.runtimes ?? []).filter(r => r.isAvailable).sort((a, b) => newerFirst(a.version, b.version))) {
+        for (const { name } of runtime.supportedDeviceTypes ?? []) {
+          if (!types.has(name)) types.set(name, []);
+          types.get(name)!.push(runtime.name);
+        }
+      }
       // An invalidated discovery may still serve its original callers, but
       // cannot replace the identities learned by a newer discovery.
       if (this.simulatorDiscovery === query) this.knownSimulatorIds = new Set(devices.map(device => device.id));
-      return devices;
+      return { devices, simulatorTypes: Array.from(types, ([name, runtimes]) => ({ name, runtimes })) };
     }).finally(() => { if (this.simulatorDiscovery === query) this.simulatorDiscovery = undefined; });
     this.simulatorDiscovery = query;
     return query;
@@ -498,10 +605,10 @@ export class AppleHub {
     return this.physicalDiscovery ??= this.deviceJson(['list', 'devices']).then(physicalDevices).finally(() => { this.physicalDiscovery = undefined; });
   }
 
-  private async deviceList(selectedId?: string): Promise<{ devices: Device[]; warnings: string[] }> {
+  private async deviceList(selectedId?: string) {
     const simulatorQuery = this.discoverSimulators();
     const physicalQuery = selectedId && this.knownSimulatorIds.has(selectedId)
-      ? simulatorQuery.then(devices => devices.some(device => device.id === selectedId) ? [] : this.discoverPhysical(), () => this.discoverPhysical())
+      ? simulatorQuery.then(({ devices }) => devices.some(device => device.id === selectedId) ? [] : this.discoverPhysical(), () => this.discoverPhysical())
       : this.discoverPhysical();
     const [simulators, physical, created] = await Promise.allSettled([
       simulatorQuery,
@@ -510,16 +617,16 @@ export class AppleHub {
     ]);
     const devices: Device[] = [];
     const warnings: string[] = [];
-    [simulators, physical].forEach((result, index) => {
-      if (result.status === 'fulfilled') devices.push(...result.value);
-      else warnings.push(`${index === 0 ? 'Simulator' : 'Physical device'} discovery failed: ${String(result.reason)}`);
-    });
+    if (simulators.status === 'fulfilled') devices.push(...simulators.value.devices);
+    else warnings.push(`Simulator discovery failed: ${String(simulators.reason)}`);
+    if (physical.status === 'fulfilled') devices.push(...physical.value);
+    else warnings.push(`Physical device discovery failed: ${String(physical.reason)}`);
     if (created.status === 'rejected') warnings.push('Simulator ownership records could not be read. Creation and cleanup may be unavailable.');
     const ownership = created.status === 'fulfilled' ? created.value : {};
     return { devices: devices.map(device => {
       const entry = ownership[device.id];
       return entry ? { ...device, createdByHub: true, ownedByInstance: entry.owned, abandoned: entry.abandoned, ...(entry.owner ? { creationOwner: entry.owner } : {}) } : device;
-    }), warnings };
+    }), warnings, simulatorTypes: simulators.status === 'fulfilled' ? simulators.value.simulatorTypes : undefined };
   }
 
   async status(): Promise<HubState> {
@@ -621,7 +728,7 @@ export class AppleHub {
     } catch (error) {
       await this.disconnect(session.public.id).catch(() => {});
       // A joined session can end between Xcode naming it and the first observation.
-      if (error instanceof SessionExpiredError && origin !== 'new' && !retried && !this.closed) return this.startSession(deviceId, { takeOver, share }, true);
+      if (error instanceof SessionExpiredError && !error.cause && origin !== 'new' && !retried && !this.closed) return this.startSession(deviceId, { takeOver, share }, true);
       throw error;
     }
   }
@@ -635,16 +742,36 @@ export class AppleHub {
     return this.focus && this.focus.deviceId !== session.public.device.id ? { ...this.focus } : undefined;
   }
 
-  /** Xcode ended the session, through another tool or a restart, so there is nothing left to end. */
-  private expire(session: NativeSession) {
-    if (session.closing) return;
+  private releaseSession(session: NativeSession, expired: boolean) {
     session.closing = true;
     clearTimeout(session.timer);
     this.video.closeSession(session.public.id);
-    this.observer?.closeSession(session.public.id);
     for (const [streamId, cursor] of this.activityCursors) if (cursor.sessionId === session.public.id) this.activityCursors.delete(streamId);
-    this.sessions.delete(session.public.id);
-    void this.registry.release(session.key, session.public.id).catch(() => {});
+    // Expiry originates inside the queue. Explicit disconnect waits for any
+    // in-flight operation before restoring its changes.
+    const pending = expired ? Promise.resolve() : session.queue;
+    const failures: unknown[] = [];
+    const stopped = this.observer?.closeSession(session.public.id).catch(error => failures.push(error));
+    const ending = pending.then(async () => {
+      await stopped;
+      try {
+        await this.registry.lifecycle(session.public.device.id, async () => {
+          try { await this.deviceOps.restore(session.public, (args, timeout) => this.boundary.command(args, timeout)); }
+          catch (error) { failures.push(error); }
+          const { known, last, foreign } = await this.registry.release(session.key, session.public.id);
+          if (!expired && known && last && !foreign && session.origin !== 'other-tool') {
+            appleToolData(await this.boundary.tool('DeviceInteractionEndSession', { interactionSessionKey: session.key }));
+          }
+        });
+      } catch (error) { failures.push(error); }
+      finally { this.sessions.delete(session.public.id); }
+      if (failures.length) {
+        const message = failures.map(error => error instanceof Error ? error.message : String(error)).join(' ');
+        throw new SessionExpiredError(new AggregateError(failures, message));
+      }
+    });
+    session.queue = ending;
+    return ending;
   }
 
   /** Creates a simulator, or clones a shut-down one, and remembers it so deleteSimulator may remove it. */
@@ -680,17 +807,19 @@ export class AppleHub {
   }
 
   /** Deletes only this instance's disposable simulator, without foreign holders. */
-  async deleteSimulator(deviceId: string): Promise<Device> {
+  async deleteSimulator(deviceId: string, requireDisconnected = false): Promise<Device> {
     const device = (await this.deviceList()).devices.find(candidate => candidate.id === deviceId && candidate.kind === 'simulator');
     if (!device) throw new Error('That simulator is not in the device list.');
     if (!device.createdByHub) throw new Error(`${device.name} was not created by Sim Stage, so Sim Stage will not delete it.`);
-    // Check foreign ownership before releasing even our own view of the device.
-    await this.registry.lifecycle(deviceId, () => this.registry.requireDeletionOwner(deviceId));
-    await Promise.all([...this.sessions.values()].filter(session => session.public.device.id === deviceId).map(session => this.disconnect(session.public.id)));
+    if (!requireDisconnected) {
+      // Check foreign ownership before releasing even our own view of the device.
+      await this.registry.lifecycle(deviceId, () => this.registry.requireDeletionOwner(deviceId));
+      await Promise.all([...this.sessions.values()].filter(session => session.public.device.id === deviceId).map(session => this.disconnect(session.public.id)));
+    }
     await this.registry.lifecycle(deviceId, async () => {
       await this.registry.requireDeletionOwner(deviceId);
       // A connection may have completed while local queues were draining.
-      if ((await this.registry.forDevice(deviceId)).length) throw new DeviceConflictError('DEVICE_BUSY', deviceId, 'The simulator was reconnected during cleanup. Disconnect it and retry.');
+      if ((await this.registry.forDevice(deviceId)).length) throw new DeviceConflictError('DEVICE_BUSY', deviceId, 'The simulator is in use. Disconnect it before deleting it.');
       if (device.state !== 'Shutdown') await this.boundary.command(['simctl', 'shutdown', deviceId], 60_000);
       await this.boundary.command(['simctl', 'delete', deviceId], 60_000);
       this.knownSimulatorIds.delete(deviceId);
@@ -708,6 +837,7 @@ export class AppleHub {
     session.pending++;
     let started = false, abandoned = false;
     const result = session.queue.then(() => {
+      if (session.closing) throw new SessionExpiredError();
       // A caller that already gave up must not have its input delivered late.
       if (abandoned) throw new Error('Abandoned device request.');
       started = true;
@@ -727,10 +857,7 @@ export class AppleHub {
     finally {
       clearTimeout(timer);
       session.pending--;
-      if (!session.closing && session.pending === 0) {
-        session.timer = setTimeout(() => { void this.disconnect(sessionId).catch(() => {}); }, this.idleTimeoutMs);
-        session.timer.unref?.();
-      }
+      if (!session.closing && session.pending === 0) this.keepVideoSessionAlive(sessionId);
     }
   }
 
@@ -744,7 +871,7 @@ export class AppleHub {
     return this.serial(sessionId, async (session) => {
       this.requireSimulator(session, options);
       const enabled = options.accessibilityEnabled ?? session.public.accessibilityEnabled;
-      const recent = options.background && session.actionObservation;
+      const recent = options.background && enabled && session.actionObservation;
       const capture = recent && performance.now() - recent.at <= 1000
         ? recent.observation : enabled ? await this.nativeCapture(session) : await this.screenCapture(session);
       if (options.updateAccessibilityPreference ?? true) session.public.accessibilityEnabled = enabled;
@@ -802,8 +929,9 @@ export class AppleHub {
           interactSessionKey: session.key, interactionCommand: '', ...(attempt === 0 ? args : {}),
         }, timeoutMs));
       } catch (error) {
-        if (error instanceof Error && /Session not found/i.test(error.message)) {
-          this.expire(session);
+        if ((error instanceof McpError && error.code === ErrorCode.ConnectionClosed) ||
+            (error instanceof Error && /Session not found|^Channel disconnected\.?$/i.test(error.message))) {
+          if (!session.closing) await this.releaseSession(session, true);
           throw new SessionExpiredError();
         }
         throw error;
@@ -887,7 +1015,10 @@ export class AppleHub {
       // A rotation outside this panel invalidates cached touch coordinates.
       // Refresh from the native window rather than guessing a pixel scale.
       if (!viewport || Math.abs(size.width / size.height - viewport.width / viewport.height) > 0.02) {
-        return this.nativeCapture(session);
+        await this.nativeCapture(session);
+        const space = session.coordinateSpace!;
+        if (Math.abs(size.width / size.height - space.width / space.height) > 0.02)
+          throw new Error('Screen dimensions changed while capturing. Wait for rotation to finish.');
       }
       return { image };
     } finally {
@@ -933,25 +1064,30 @@ export class AppleHub {
 
   async action(sessionId: string, rawAction: DeviceAction, options: ActionOptions = {}): Promise<Capture> {
     const action = actionSchema.parse(rawAction);
+    const check = this.inputGuard(sessionId);
     return this.serial(sessionId, async (session) => {
       this.requireSimulator(session, options);
-      if ((options.settle ?? true) && session.public.device.kind === 'simulator' && !this.video.hasCapture(sessionId)) {
+      const simulator = session.public.device.kind === 'simulator';
+      let helper = simulator && this.video.hasCapture(sessionId);
+      if ((options.settle ?? true) && simulator && !helper) {
         // If attachment is unavailable, preserve screenshot settling before any input.
         const start = session.observerPid !== session.applicationPid
           ? this.observer?.restart(sessionId, session.public.device.id) : this.observer?.start(sessionId, session.public.device.id);
-        await start?.catch(() => {});
+        if (start) helper = await start.then(() => true, () => false);
         session.observerPid = session.applicationPid;
       }
       const target = 'element' in action ? action.element : undefined;
+      let hierarchy: string | undefined;
       if (target?.ref && options.snapshot === undefined) throw new Error('Element refs require the snapshot from the current observation. Observe again before acting.');
-      if (target || options.snapshot !== undefined || action.type === 'type') {
+      if (target || options.snapshot !== undefined || action.type === 'type' || action.type === 'path') {
         // The user or app can navigate without passing through this hub.
         // Re-observe inside the same queue operation before trusting old refs.
-        await this.nativeCapture(session);
+        hierarchy = (await this.nativeCapture(session)).hierarchy;
         if (options.snapshot !== undefined && options.snapshot !== session.snapshot?.id) {
           throw new Error('Accessibility snapshot is stale. Get the simulator state again before using an element reference.');
         }
       }
+      check();
       const bounds = () => {
         if (!session.coordinateSpace) throw new Error('Device logical coordinates are unavailable. Capture again.');
         return session.coordinateSpace;
@@ -977,7 +1113,9 @@ export class AppleHub {
         summary: element ? `${summary} ${element.label ? `“${element.label}”` : element.role}` : summary,
         ...(element ? { ref: element.ref } : {}), ...(at ? { point: at } : {}), ...(to ? { to } : {}),
       });
+      const generation = session.inputGeneration;
       let observation: NativeObservation | undefined;
+      let launched: string | undefined;
       switch (action.type) {
         case 'tap': {
           const element = action.element ? this.element(session, action.element) : undefined;
@@ -995,6 +1133,23 @@ export class AppleHub {
           } else observation = await synthesize(command);
           break;
         }
+        case 'path': {
+          this.requireSimulator(session, { simulatorOnly: true });
+          const space = bounds();
+          const normalize = ({ x, y }: { x: number; y: number }) => {
+            point(x, y);
+            return { x: x / space.width, y: y / space.height };
+          };
+          const events = action.points.map((p, i): LiveInput => ({
+            type: i === 0 ? 'down' : i === action.points.length - 1 ? 'up' : 'move',
+            ...normalize(p), dt: p.dt, ...(p.second ? { second: normalize(p.second) } : {}),
+          }));
+          note(action.points[0]!.second ? 'Two-finger gesture' : 'Drag', undefined, action.points[0], action.points.at(-1));
+          session.snapshot = undefined;
+          await this.video.path(sessionId, session.public.device.id, events, check);
+          if (options.settle === false) observation = await this.nativeCapture(session);
+          break;
+        }
         case 'swipe': {
           const command = `t ${point(action.x, action.y)} f ${point(action.toX, action.toY)} ${action.duration}`;
           note('Swipe', undefined, { x: action.x, y: action.y }, { x: action.toX, y: action.toY });
@@ -1008,16 +1163,44 @@ export class AppleHub {
             : scrollGesture(scrollRegion(element?.frame, bounds()), action.direction, action.distance);
           const command = `t ${point(from.x, from.y)} f ${point(to.x, to.y)} 0.5`;
           note(`Scroll ${action.direction}`, element, from, to);
+          if (helper) {
+            // Stop at the requested distance instead of flinging the list
+            // through seconds of inertia. Swipes retain their own velocity.
+            const space = bounds();
+            const events: LiveInput[] = Array.from({ length: 16 }, (_, step) => {
+              const t = step / 15;
+              const progress = t * (2 - t);
+              return {
+                type: step === 0 ? 'down' : 'move', dt: step ? 16 : 0,
+                x: (from.x + (to.x - from.x) * progress) / space.width,
+                y: (from.y + (to.y - from.y) * progress) / space.height,
+              };
+            });
+            events.push({ type: 'up', dt: 64, x: to.x / space.width, y: to.y / space.height });
+            session.snapshot = undefined;
+            session.actionObservation = undefined;
+            try {
+              await this.video.path(sessionId, session.public.device.id, events, check);
+              if (options.settle === false) observation = await synthesize('');
+              break;
+            } catch (error) {
+              // Only a missing input capability before dispatch permits the Xcode path.
+              if (!(error instanceof GestureUnavailableError)) throw error;
+              check();
+            }
+          }
           observation = await synthesize(command);
           break;
         }
         case 'type':
           {
-            const secureFields = session.snapshot?.elements.filter(element => element.role === 'SecureTextField') ?? [];
+            // Clipping targets to the viewport can hide a focused secure field.
+            const hasSecureFields = /^\s*SecureTextField,/m.test(hierarchy!);
             const element = action.element ? this.element(session, action.element) : undefined;
-            const intoSecureField = element?.role === 'SecureTextField'
-              || (action.x !== undefined && secureFields.some(field => action.x! >= field.frame.x && action.x! <= field.frame.x + field.frame.width && action.y! >= field.frame.y && action.y! <= field.frame.y + field.frame.height))
-              || (!action.element && action.x === undefined && secureFields.length > 0);
+            const at = element?.point ?? (action.x !== undefined ? { x: action.x, y: action.y! } : undefined);
+            const intoSecureField = hasSecureFields && (!at || element?.role === 'SecureTextField'
+              || parseHierarchy(hierarchy!).nodes.some(({ role, frame }) => role === 'SecureTextField'
+                && at.x >= frame.x && at.x <= frame.x + frame.width && at.y >= frame.y && at.y <= frame.y + frame.height));
             if (intoSecureField) throw new Error('Sim Stage does not type into secure fields. Enter credentials directly on the device outside the assistant conversation.');
           }
           if (action.element || action.x !== undefined) {
@@ -1047,8 +1230,21 @@ export class AppleHub {
           break;
         }
         case 'orientation': note(`Rotate to ${orientationNames[action.orientation]}`); observation = await synthesize(`orientation ${action.orientation}`); break;
-        case 'openSettings': note('Open Settings'); observation = await synthesize('', 'com.apple.Preferences'); break;
-        case 'launchApp': note(`Open ${action.bundleId}`); observation = await synthesize('', action.bundleId); break;
+        case 'openSettings':
+        case 'launchApp': {
+          const bundle = action.type === 'openSettings' ? 'com.apple.Preferences' : action.bundleId;
+          note(action.type === 'openSettings' ? 'Open Settings' : `Open ${bundle}`);
+          if (session.public.device.kind === 'simulator') {
+            // Xcode activation can block the viewer for seconds after launch.
+            // Never retry a failed launch through a second control channel.
+            session.snapshot = undefined;
+            session.actionObservation = undefined;
+            await this.boundary.command(['simctl', 'launch', session.public.device.id, bundle]);
+            launched = bundle;
+            if (options.settle === false) observation = await synthesize('');
+          } else observation = await synthesize('', bundle);
+          break;
+        }
       }
       let quiet = false;
       if ((options.settle ?? true) && this.observer && !this.video.hasCapture(sessionId) && (session.observerPid !== session.applicationPid || action.type === 'launchApp' || action.type === 'openSettings')) {
@@ -1058,28 +1254,53 @@ export class AppleHub {
       }
       // Xcode observes immediately after the event, often mid-transition. Observe again once the screen is still.
       if (options.settle ?? true) {
-        const settling = session.public.device.kind === 'simulator' ? this.video.waitForIdle(sessionId) ?? this.observer?.waitForIdle(sessionId) : undefined;
-        quiet = await (settling === undefined ? this.waitForIdle(session) : settling.catch(() => this.waitForIdle(session)));
-        observation = await synthesize('');
+        // The first quiet interval can precede the app's response. If frames
+        // resume during the read or launch still shows the old app, spend
+        // the remaining settle budget on observation only. Never repeat input.
+        let budget = launched ? APP_FOREGROUND_TIMEOUT_MS : 2500;
+        const deadline = performance.now() + budget;
+        do {
+          const settling = simulator ? this.video.waitForIdle(sessionId, Math.min(2000, budget)) ?? this.observer?.waitForIdle(sessionId, Math.min(2500, budget)) : undefined;
+          const stills = () => this.waitForIdle(session, Math.min(2500, deadline - performance.now()));
+          const idle = await (settling?.catch(stills) ?? stills());
+          const moved = idle && simulator ? this.video.watchFrames(sessionId) : undefined;
+          observation = await synthesize('');
+          if (generation !== session.inputGeneration) break;
+          const observed = session.snapshot?.bundleId;
+          const oldApp = launched && observed && observed !== launched;
+          quiet = idle && !moved?.() && !oldApp;
+          if (quiet || (!idle && !oldApp)) break;
+          budget = Math.floor(deadline - performance.now());
+        } while (budget >= 150);
       }
-      if (quiet && observation!.inputGeneration === session.inputGeneration) session.actionObservation = { at: performance.now(), observation: observation! };
-      return this.captureResult(session, observation!, options.accessibilityEnabled ?? session.public.accessibilityEnabled, options);
+      if (quiet) session.actionObservation = { at: performance.now(), observation: observation! };
+      const result = await this.captureResult(session, observation!, options.accessibilityEnabled ?? session.public.accessibilityEnabled, options);
+      if (options.settle ?? true) result.settled = quiet;
+      return result;
     });
   }
 
 
   async settings(sessionId: string, rawSettings?: DeviceSettings, options: CaptureOptions = {}): Promise<Capture> {
     const settings = rawSettings === undefined ? {} : settingsSchema.parse(rawSettings);
+    const check = Object.keys(settings).length ? this.inputGuard(sessionId) : undefined;
     return this.serial(sessionId, async (session) => {
       this.requireSimulator(session, options);
       // Appearance and text size can move controls even when AX is hidden.
       // A screenshot-only result cannot verify the old element positions.
-      if (Object.keys(settings).length) session.snapshot = undefined;
+      if (Object.keys(settings).length) {
+        session.snapshot = undefined;
+        session.actionObservation = undefined;
+      }
       const id = session.public.device.id;
       if (session.public.device.kind === 'simulator') {
-        if (settings.appearance) await this.boundary.command(['simctl', 'ui', id, 'appearance', settings.appearance]);
-        if (settings.textSize) await this.boundary.command(['simctl', 'ui', id, 'content_size', settings.textSize]);
-        if (settings.increasedContrast !== undefined) await this.boundary.command(['simctl', 'ui', id, 'increase_contrast', settings.increasedContrast ? 'enabled' : 'disabled']);
+        const set = (key: string, value: string) => {
+          check?.();
+          return this.boundary.command(['simctl', 'ui', id, key, value]);
+        };
+        if (settings.appearance) await set('appearance', settings.appearance);
+        if (settings.textSize) await set('content_size', settings.textSize);
+        if (settings.increasedContrast !== undefined) await set('increase_contrast', settings.increasedContrast ? 'enabled' : 'disabled');
       }
       const flags: string[] = [];
       if (session.public.device.kind === 'device') {
@@ -1092,9 +1313,15 @@ export class AppleHub {
       }
       if (settings.reduceMotion !== undefined) flags.push('--reduce-motion', settings.reduceMotion ? 'on' : 'off');
       if (settings.reduceTransparency !== undefined) flags.push('--reduce-transparency', settings.reduceTransparency ? 'on' : 'off');
-      if (flags.length) await this.boundary.command(['devicectl', '--quiet', 'device', 'settings', 'appearance', '--device', id, ...flags]);
+      if (flags.length) {
+        check?.();
+        await this.boundary.command(['devicectl', '--quiet', 'device', 'settings', 'appearance', '--device', id, ...flags]);
+      }
       // Settings commands can return before the foreground app redraws.
-      if (Object.keys(settings).length) await this.waitForIdle(session);
+      if (check) {
+        const settling = this.video.waitForIdle(sessionId);
+        await (settling?.catch(() => this.waitForIdle(session)) ?? this.waitForIdle(session));
+      }
       const enabled = options.accessibilityEnabled ?? session.public.accessibilityEnabled;
       const capture = enabled ? await this.nativeCapture(session) : await this.screenCapture(session);
       const result = await this.captureResult(session, capture, enabled, options);
@@ -1110,23 +1337,7 @@ export class AppleHub {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     if (session.closing) { await session.queue; return; }
-    session.closing = true;
-    clearTimeout(session.timer);
-    this.video.closeSession(sessionId);
-    await this.observer?.closeSession(sessionId);
-    for (const [streamId, cursor] of this.activityCursors) if (cursor.sessionId === sessionId) this.activityCursors.delete(streamId);
-    const ending = session.queue.then(async () => {
-      try {
-        await this.registry.lifecycle(session.public.device.id, async () => {
-          const { known, last, foreign } = await this.registry.release(session.key, sessionId);
-          if (known && last && !foreign && session.origin !== 'other-tool') {
-            appleToolData(await this.boundary.tool('DeviceInteractionEndSession', { interactionSessionKey: session.key }));
-          }
-        });
-      } finally { this.sessions.delete(sessionId); }
-    });
-    session.queue = ending.catch(() => {});
-    await ending;
+    await this.releaseSession(session, false);
   }
 
   close(): Promise<void> {

@@ -3,11 +3,14 @@ import { randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { fileURLToPath } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
-import { VIDEO_MAX_FRAME_AGE_MS, type DeviceActivity, type DeviceFocus, type LiveInput } from "./shared.js";
+import { maxStreamDimension, minStreamDimension, VIDEO_MAX_FRAME_AGE_MS, type DeviceActivity, type DeviceFocus, type LiveInput } from "./shared.js";
 import { declareH264DecodeOrder, inspectVideoAccessUnit, provisionalCodec, type VideoCodec } from "./video-codec.js";
 
 /** The helper encodes each frame the simulator renders, which is 60 Hz on current runtimes. */
 export const VIDEO_FPS = 60;
+
+/** No touch has been sent. Delivery failures after dispatch must never be retried. */
+export class GestureUnavailableError extends Error {}
 
 export interface VideoStream {
   sessionId: string;
@@ -39,16 +42,49 @@ export interface NativeVideoFrame { id: number; capturedAtUnixMs: number; data: 
 
 /** Each length-prefixed record contains uint64be ID, uint64be Unix capture ms, then Annex B. */
 export class AccessUnitReader {
-  private buffered = Buffer.alloc(0);
-  push(chunk: Buffer, consume: (frame: NativeVideoFrame) => void) {
-    this.buffered = Buffer.concat([this.buffered, chunk]);
-    while (this.buffered.length >= 4) {
-      const size = this.buffered.readUInt32BE(0);
-      if (size <= 16 || size > 8 * 1024 * 1024) throw new Error("Invalid simulator video access unit.");
-      if (this.buffered.length < size + 4) return;
-      consume({ id: Number(this.buffered.readBigUInt64BE(4)), capturedAtUnixMs: Number(this.buffered.readBigUInt64BE(12)), data: this.buffered.subarray(20, size + 4) });
-      this.buffered = this.buffered.subarray(size + 4);
+  private header = Buffer.allocUnsafe(4);
+  private partial?: Buffer;
+  private filled = 0;
+
+  push(chunk: Buffer, consume: (frame: NativeVideoFrame, packet: Buffer) => void) {
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (!this.partial) {
+        let size: number;
+        if (!this.filled && chunk.length - offset >= 4) {
+          size = chunk.readUInt32BE(offset);
+          offset += 4;
+        } else {
+          const copied = chunk.copy(this.header, this.filled, offset);
+          this.filled += copied;
+          offset += copied;
+          if (this.filled < 4) return;
+          size = this.header.readUInt32BE(0);
+          this.filled = 0;
+        }
+        if (size <= 16 || size > 8 * 1024 * 1024) throw new Error("Invalid simulator video access unit.");
+        // A complete packet already has the WebSocket wire format. Allocate
+        // at most once when the OS splits a large packet across pipe reads.
+        if (chunk.length - offset >= size) {
+          this.emit(chunk.subarray(offset, offset + size), consume);
+          offset += size;
+          continue;
+        }
+        this.partial = Buffer.allocUnsafe(size);
+      }
+      const copied = chunk.copy(this.partial, this.filled, offset);
+      this.filled += copied;
+      offset += copied;
+      if (this.filled < this.partial.length) return;
+      const packet = this.partial;
+      this.partial = undefined;
+      this.filled = 0;
+      this.emit(packet, consume);
     }
+  }
+
+  private emit(packet: Buffer, consume: (frame: NativeVideoFrame, packet: Buffer) => void) {
+    consume({ id: Number(packet.readBigUInt64BE(0)), capturedAtUnixMs: Number(packet.readBigUInt64BE(8)), data: packet.subarray(16) }, packet);
   }
 }
 
@@ -64,12 +100,26 @@ export class LiveInputPacer {
   private timer: ReturnType<typeof setTimeout> | undefined;
   constructor(private readonly write: (lines: string) => void, private readonly now = () => performance.now()) {}
 
-  push(events: LiveInput[]) {
+  push(events: LiveInput[], requestId?: number, scripted = false) {
     const arrival = this.now();
-    for (const event of events) {
-      this.last = Math.max(this.last, Math.min(Math.max(arrival, this.last + event.dt), arrival + INPUT_LAG_MS));
-      this.queue.push({ at: this.last, line: event.type === "home" ? "home\n" : `t ${event.type[0]} ${event.x.toFixed(5)} ${event.y.toFixed(5)}\n` });
+    const first = events[0]!;
+    // A late batch should trace the whole curve instead of squeezing every
+    // sample past the lag limit onto the same instant. Explicit agent paths
+    // are timed in advance, so their requested spacing remains unchanged.
+    // Waiting for a lift acknowledgment can delay that lift. Do not carry
+    // this delay into the next independent gesture or Home press.
+    const continuing = first.type === "move" || first.type === "up";
+    const lead = !scripted && continuing ? Math.max(0, this.last + first.dt - arrival) : 0;
+    const duration = lead + events.reduce((sum, event) => sum + event.dt, 0) - first.dt;
+    const scale = scripted || !duration ? 1 : Math.min(1, INPUT_LAG_MS / duration);
+    const xy = (point: { x: number; y: number }) => `${point.x.toFixed(5)} ${point.y.toFixed(5)}`;
+    this.last = arrival + lead * scale;
+    for (const [index, event] of events.entries()) {
+      if (index) this.last += event.dt * scale;
+      const line = event.type === "home" ? "home" : `t ${event.type[0]} ${xy(event)}${event.second ? " " + xy(event.second) : ""}`;
+      this.queue.push({ at: this.last, line: line + "\n" });
     }
+    if (requestId !== undefined) this.queue.push({ at: this.last, line: `ack ${requestId}\n` });
     this.drain();
   }
 
@@ -77,6 +127,7 @@ export class LiveInputPacer {
     clearTimeout(this.timer);
     this.timer = undefined;
     this.queue = [];
+    this.last = -Infinity;
   }
 
   private drain() {
@@ -102,8 +153,13 @@ interface Channel {
   process?: ChildProcessWithoutNullStreams;
   stderr: string;
   diagnostics: string;
+  emittedFrames: number;
   input?: { available: boolean; message?: string };
   pacer?: LiveInputPacer;
+  // Stream ids identify the viewer that may continue or cancel a contact.
+  // Sequences fence off late downs when an emergency release overtakes them.
+  sequences: Map<string, number>;
+  gesture?: { owner: string; fingers: number; request?: number; error?: string };
   keyframeRequestedAt?: number;
   heartbeat: ReturnType<typeof setInterval>;
   startup?: ReturnType<typeof setTimeout>;
@@ -130,6 +186,10 @@ const RELAY_BYTES = 2 * 1024 * 1024;
 const RELAY_FRAMES = 30;
 const READ_WAIT_MS = 250;
 
+function channelKey(sessionId: string, format: VideoCodec, maxDimension?: number) {
+  return `${sessionId}:${format}${maxDimension ? `:${maxDimension}` : ""}`;
+}
+
 function nativeFailure(stderr: string): string {
   for (const line of stderr.trim().split("\n").reverse()) {
     try {
@@ -151,6 +211,7 @@ export class SimulatorVideo {
   private server?: Server;
   private sockets?: WebSocketServer;
   private listening?: Promise<string>;
+  private readonly socketIds = new WeakMap<WebSocket, string>();
   private readonly tickets = new Map<string, Ticket>();
   private readonly channels = new Map<string, Channel>();
   private readonly relays = new Map<string, Relay>();
@@ -161,7 +222,12 @@ export class SimulatorVideo {
   origin(): Promise<string> {
     if (this.closed) return Promise.reject(new Error("Simulator video is closed."));
     if (this.listening) return this.listening;
-    this.listening = this.listen();
+    this.listening = this.listen().catch(error => {
+      this.listening = undefined;
+      this.sockets?.close();
+      this.server?.close();
+      throw error;
+    });
     return this.listening;
   }
 
@@ -181,7 +247,7 @@ export class SimulatorVideo {
       }
       clearTimeout(ticket.timer);
       this.tickets.delete(token!);
-      sockets.handleUpgrade(request, socket, head, client => this.watch(client, ticket));
+      sockets.handleUpgrade(request, socket, head, client => this.watch(client, ticket, token!));
     });
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
@@ -249,35 +315,194 @@ export class SimulatorVideo {
     if (relay?.sessionId === sessionId) this.stopRelay(relay);
   }
 
-  /** Sends touch and Home input through a running helper for the session, bypassing Xcode's event path. */
-  input(sessionId: string, events: LiveInput[]) {
-    if (this.closed) throw new Error("Simulator video is closed.");
-    const running = [...this.channels.values()].filter(channel => channel.sessionId === sessionId && channel.process?.exitCode === null && channel.process.signalCode === null);
-    const channel = running.find(candidate => candidate.input?.available !== false);
-    if (!channel) {
-      const unavailable = running.find(candidate => candidate.input?.available === false);
-      throw new Error(unavailable ? `Live input is unavailable: ${unavailable.input!.message ?? "SimulatorKit rejected the connection."}` : "Live input needs running simulator video for this session.");
+  hasLiveGesture(sessionId: string): boolean {
+    for (const channel of this.channels.values()) {
+      const owner = channel.gesture?.owner;
+      if (channel.sessionId === sessionId && owner && owner !== "path" && owner !== "tap" && owner !== "key") return true;
     }
-    channel.pacer ??= new LiveInputPacer(lines => { if (channel.process?.stdin.writable) channel.process.stdin.write(lines); });
-    channel.pacer.push(events);
-    this.options.keepAlive?.(sessionId);
+    return false;
+  }
+
+  private inputChannel(sessionId: string, streamId?: string) {
+    return [...this.channels.values()].find(channel => channel.sessionId === sessionId &&
+      channel.process?.exitCode === null && channel.process.signalCode === null &&
+      (streamId === undefined ? channel.input?.available === true : channel.sequences.has(streamId)));
+  }
+
+  /** Queue a new encoded size without replacing the viewer or its live contacts. */
+  resize(sessionId: string, streamId: string, maxDimension: number): boolean {
+    if (!Number.isInteger(maxDimension) || maxDimension < minStreamDimension || maxDimension > maxStreamDimension) {
+      throw new RangeError(`Video size must be an integer from ${minStreamDimension} to ${maxStreamDimension} pixels.`);
+    }
+    const channel = streamId ? this.inputChannel(sessionId, streamId) : undefined;
+    if (!channel?.process?.stdin.writable) throw new Error("Simulator video stream expired or is unavailable.");
+    if (channel.clients.size + channel.relays.size > 1) return false;
+
+    channel.process.stdin.write(`resize ${maxDimension}\n`);
+    // Keep a preexisting encoder at the requested size available to new viewers.
+    const key = channelKey(sessionId, channel.format, maxDimension);
+    this.channels.delete(channel.key);
+    channel.key = this.channels.has(key) ? `${key}:${streamId}` : key;
+    channel.maxDimension = maxDimension;
+    this.channels.set(channel.key, channel);
+    return true;
+  }
+
+  /** A batch completes only after the native HID callbacks, never on a pipe write. */
+  input(sessionId: string, events: LiveInput[], streamId?: string, sequence?: number): Promise<void> {
+    if (this.closed) throw new Error("Simulator video is closed.");
+    const channel = this.inputChannel(sessionId, streamId);
+    if (!channel || channel.input?.available === false) {
+      const unavailable = channel ?? [...this.channels.values()].find(candidate => candidate.sessionId === sessionId && candidate.input?.available === false);
+      throw new Error(unavailable ? `Live input is unavailable: ${unavailable.input?.message ?? "SimulatorKit rejected the connection."}` : "Live input needs running simulator video for this session.");
+    }
+    if (sequence !== undefined) {
+      if (!streamId || sequence <= channel.sequences.get(streamId)!) throw new Error("Ignoring outdated simulator input.");
+      channel.sequences.set(streamId, sequence);
+    }
+    const owner = streamId ?? "legacy";
+    if (events.length === 1 && events[0]!.type === "cancel") {
+      return channel.gesture?.owner === owner ? this.cancel(channel) : Promise.resolve();
+    }
+    // A human down stops an agent gesture, including a pending long press
+    // or the gap before the second contact of a double tap.
+    const active = [...this.channels.values()].find(other => other.sessionId === sessionId && other.gesture);
+    if ((active?.gesture?.owner === "path" || active?.gesture?.owner === "tap") && events[0]?.type === "down") {
+      return this.cancel(active, owner).then(() => {
+        if (streamId && channel.sequences.get(streamId) !== (sequence ?? 0)) throw new Error("Ignoring outdated simulator input.");
+        return this.paced(channel, events, owner);
+      });
+    }
+    return this.paced(channel, events, owner);
+  }
+
+  private paced(channel: Channel, events: LiveInput[], owner: string) {
+    let fingers = channel.gesture?.fingers ?? 0;
+    for (const event of events) {
+      if (event.type === "cancel") { fingers = 0; continue; }
+      if (event.type === "home") {
+        if (fingers) throw new Error("Release the touch before pressing Home.");
+        continue;
+      }
+      const count = event.second ? 2 : 1;
+      if (event.type === "down" ? fingers !== 0 : !fingers || (event.type === "up" && fingers !== count)) throw new Error("Touch no longer matches the active gesture. Start a new gesture.");
+      fingers = event.type === "up" ? 0 : count;
+    }
+    const scripted = owner === "path";
+    if (!events.length || (scripted && fingers)) throw new Error("A simulator path needs a complete gesture.");
+    const duration = scripted ? events.reduce((sum, e) => sum + e.dt, 0) : INPUT_LAG_MS;
+    return this.command(channel, owner, fingers, "gesture", duration, id => {
+      channel.pacer ??= new LiveInputPacer(lines => {
+        if (!channel.process?.stdin.writable) this.fail(channel, "The simulator input connection closed.");
+        else channel.process.stdin.write(lines);
+      });
+      channel.pacer.push(events, id, scripted);
+    });
+  }
+
+  private cancel(channel: Channel, nextOwner?: string) {
+    const { owner, request } = channel.gesture!;
+    channel.pacer?.close();
+    const interrupted = request !== undefined ? channel.settles.get(request) : undefined;
+    if (interrupted) {
+      clearTimeout(interrupted.timer);
+      channel.settles.delete(request!);
+      channel.gesture = undefined;
+    }
+    // Keep a headless path's temporary helper alive until the lift is confirmed.
+    return this.command(channel, nextOwner ?? owner, 0, "release", 0, id => channel.process!.stdin.write(`reset ${id}\n`))
+      .finally(() => interrupted?.reject(new Error("Simulator gesture was interrupted.")));
+  }
+
+  private command(channel: Channel, owner: string, fingers: number, action: string, duration: number, send: (id: number) => void): Promise<void> {
+    if (!channel.process?.stdin.writable) {
+      this.fail(channel, "The simulator input connection closed.");
+      return Promise.reject(new Error("The simulator input connection closed."));
+    }
+    for (const candidate of this.channels.values()) {
+      if (candidate.sessionId === channel.sessionId && candidate.gesture &&
+          (candidate !== channel || candidate.gesture.owner !== owner || candidate.gesture.request !== undefined)) {
+        return Promise.reject(new Error("Another gesture is active on this simulator."));
+      }
+    }
+    this.options.keepAlive?.(channel.sessionId);
+    const id = ++this.settleId;
+    channel.gesture = { owner, fingers, request: id };
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const message = channel.gesture?.error ?? `Simulator ${action} acknowledgment timed out. Observe before retrying.`;
+        channel.settles.get(id)?.reject(new Error(message));
+        // If the helper is wedged we cannot know whether a finger is held.
+        // Stop this channel so native teardown lifts it before reconnection.
+        this.fail(channel, message);
+      }, duration + 3000);
+      const finish = (error?: Error) => {
+        clearTimeout(timer);
+        channel.settles.delete(id);
+        if (channel.gesture?.request === id) channel.gesture = !error && fingers ? { owner, fingers } : undefined;
+        if (error) reject(error);
+        else resolve();
+      };
+      channel.settles.set(id, {
+        timer, reject: finish,
+        // A reset supersedes the preceding gesture. Its error diagnostic may
+        // still be in the pipe, but a successful reset confirms the lift.
+        resolve: success => finish(success && (action === "release" || !channel.gesture?.error) ? undefined : new Error(channel.gesture?.error ?? `Simulator ${action} delivery failed. Observe before retrying.`)),
+      });
+      try { send(id); }
+      catch (error) { this.fail(channel, String(error)); }
+    });
   }
 
   /** Acknowledged input-only tap, when an active helper supports simulator input. */
   tap(sessionId: string, x: number, y: number, count = 1, duration = 0.05): Promise<void> | undefined {
-    const channel = [...this.channels.values()].find(channel => channel.sessionId === sessionId && channel.process?.stdin.writable && channel.input?.available === true);
-    if (!channel) return undefined;
-    const id = ++this.settleId;
-    return new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => { channel.settles.delete(id); reject(new Error("Simulator tap acknowledgment timed out. Observe before retrying.")); }, duration * count * 1000 + 3000);
-      channel.settles.set(id, { resolve: success => success ? resolve() : reject(new Error("Simulator tap delivery failed. Observe before retrying.")), reject, timer });
-      channel.process!.stdin.write(`tap ${id} ${x} ${y} ${count} ${duration}\n`);
-    });
+    const channel = this.inputChannel(sessionId);
+    if (channel) return this.command(channel, "tap", 0, "tap", duration * count * 1000,
+      id => channel.process!.stdin.write(`tap ${id} ${x} ${y} ${count} ${duration}\n`));
+  }
+
+  key(sessionId: string, usage: number, modifiers: number): Promise<void> | undefined {
+    const channel = this.inputChannel(sessionId);
+    if (channel) return this.command(channel, "key", 0, "key", 0,
+      id => channel.process!.stdin.write(`key ${id} ${usage} ${modifiers}\n`));
+  }
+
+  /** A headless path uses the same observed, correctly oriented input bridge. */
+  async path(sessionId: string, deviceId: string, events: LiveInput[], check?: () => void) {
+    let channel = this.inputChannel(sessionId);
+    if (channel && !channel.startup) {
+      check?.();
+      return this.paced(channel, events, "path");
+    }
+    const offline = !channel && [...this.channels.values()].find(c => c.sessionId === sessionId && c.input?.available === false);
+    if (offline) throw new GestureUnavailableError(offline.input?.message ?? "Simulator gesture input is unavailable.");
+    const stream = await this.stream(sessionId, deviceId, "h264", minStreamDimension);
+    const streamId = stream.streamId!;
+    try {
+      check?.();
+      // Dimensions and rotation are initialized on the first encoded frame.
+      while (!(await this.read(sessionId, streamId)).frames.length) { /* bounded by capture startup */ }
+      channel = this.inputChannel(sessionId, streamId);
+      if (!channel || channel.input?.available === false) throw new GestureUnavailableError(channel?.input?.message ?? "Simulator gesture input is unavailable.");
+      check?.();
+      await this.paced(channel, events, "path");
+    } finally {
+      this.stop(sessionId, streamId);
+    }
   }
 
   hasCapture(sessionId: string): boolean {
     return [...this.channels.values()].some(channel => channel.sessionId === sessionId && !!channel.process?.stdin.writable);
+  }
 
+  /** Guard an observation against activity on any of its shared capture streams. */
+  watchFrames(sessionId: string): (() => boolean) | undefined {
+    const watching = [...this.channels.values()]
+      .filter(channel => channel.sessionId === sessionId && channel.process?.stdin.writable)
+      .map(channel => ({ channel, before: channel.emittedFrames }));
+    if (!watching.length) return undefined;
+    return () => watching.some(({ channel, before }) =>
+      this.channels.get(channel.key) !== channel || channel.emittedFrames - before > 1);
   }
 
   /** Uses the active damage callback, never idle-refresh output, to settle an action. */
@@ -349,6 +574,7 @@ export class SimulatorVideo {
     };
     this.relays.set(streamId, relay);
     channel.relays.add(relay);
+    channel.sequences.set(streamId, 0);
     this.armRelayIdle(relay);
     this.startCapture(channel);
     return relay;
@@ -374,16 +600,17 @@ export class SimulatorVideo {
     }
     const channel = relay.channel;
     channel.relays.delete(relay);
+    this.releaseInput(channel, relay.streamId);
     if (!channel.clients.size && !channel.relays.size) this.stopChannel(channel);
   }
 
   private channelFor(ticket: Ticket): Channel {
-    const key = `${ticket.sessionId}:${ticket.format}${ticket.maxDimension ? `:${ticket.maxDimension}` : ""}`;
+    const key = channelKey(ticket.sessionId, ticket.format, ticket.maxDimension);
     let channel = this.channels.get(key);
     if (!channel) {
       channel = {
         key, format: ticket.format, sessionId: ticket.sessionId, deviceId: ticket.deviceId, maxDimension: ticket.maxDimension,
-        clients: new Set(), waitingForKey: new Set(), relays: new Set(), settles: new Map(), stderr: "", diagnostics: "",
+        clients: new Set(), sequences: new Map(), waitingForKey: new Set(), relays: new Set(), settles: new Map(), stderr: "", diagnostics: "", emittedFrames: 0,
         heartbeat: setInterval(() => {
           if (channel) {
             this.options.keepAlive?.(channel.sessionId);
@@ -404,9 +631,11 @@ export class SimulatorVideo {
     catch (error) { this.fail(channel, `Could not start simulator video: ${error instanceof Error ? error.message : String(error)}`); }
   }
 
-  private watch(client: WebSocket, ticket: Ticket) {
+  private watch(client: WebSocket, ticket: Ticket, streamId: string) {
     const current = this.channelFor(ticket);
     current.clients.add(client);
+    this.socketIds.set(client, streamId);
+    current.sequences.set(streamId, 0);
     current.waitingForKey.add(client);
     // Only dependency recovery is accepted here; input continues through typed MCP tools.
     client.on("message", (data, binary) => {
@@ -437,9 +666,9 @@ export class SimulatorVideo {
     channel.process = process;
     // The helper's first frame is a keyframe.
     channel.keyframeRequestedAt = performance.now();
-    process.stdin.on("error", () => {});
+    process.stdin.on("error", error => this.fail(channel, `Simulator input connection failed: ${error.message}`));
     const reader = new AccessUnitReader();
-    channel.startup = setTimeout(() => this.fail(channel, "Simulator produced no video frames. Check the selected Xcode and booted simulator."), 15_000);
+    channel.startup = setTimeout(() => this.fail(channel, "Simulator produced no playable video frames. Check the selected Xcode and booted simulator."), 15_000);
     channel.startup.unref();
     process.stderr.on("data", (chunk: Buffer) => {
       const text = chunk.toString();
@@ -451,18 +680,21 @@ export class SimulatorVideo {
     process.stdout.on("data", (chunk: Buffer) => {
       if (this.channels.get(channel.key) !== channel) return;
       try {
-        reader.push(chunk, native => {
+        reader.push(chunk, (native, packet) => {
+          channel.emittedFrames++;
           const encoded = native.data;
-          clearTimeout(channel.startup);
-          channel.startup = undefined;
           const frame = inspectVideoAccessUnit(encoded, channel.format);
           const key = frame.keyFrame && frame.hasParameterSets;
-          const data = key && channel.format === "h264" ? Buffer.from(declareH264DecodeOrder(encoded)) : encoded;
-          const unit = { ...native, data };
-          const envelope = Buffer.alloc(16);
-          envelope.writeBigUInt64BE(BigInt(native.id), 0);
-          envelope.writeBigUInt64BE(BigInt(native.capturedAtUnixMs), 8);
-          if (key) channel.keyframeRequestedAt = undefined;
+          const declared = key && channel.format === "h264" ? declareH264DecodeOrder(encoded) : encoded;
+          if (declared !== encoded) {
+            native.data = Buffer.from(declared.buffer, declared.byteOffset, declared.byteLength);
+            if (channel.clients.size) packet = Buffer.concat([packet.subarray(0, 16), native.data]);
+          }
+          if (key) {
+            clearTimeout(channel.startup);
+            channel.startup = undefined;
+            channel.keyframeRequestedAt = undefined;
+          }
           for (const client of channel.clients) {
             if (client.readyState !== WebSocket.OPEN) continue;
             // Closing preserves dependency order; the viewer reconnects at a new keyframe.
@@ -475,9 +707,9 @@ export class SimulatorVideo {
               if (!key) continue;
               channel.waitingForKey.delete(client);
             }
-            client.send(Buffer.concat([envelope, data]), { binary: true });
+            client.send(packet, { binary: true });
           }
-          for (const relay of channel.relays) this.deliver(relay, unit, key);
+          for (const relay of channel.relays) this.deliver(relay, native, key);
         });
       } catch (error) { this.fail(channel, String(error)); }
     });
@@ -495,6 +727,9 @@ export class SimulatorVideo {
         const pending = channel.settles.get(event.requestId);
         if (pending) { clearTimeout(pending.timer); channel.settles.delete(event.requestId); pending.resolve(event.event === "input-complete" ? event.success === true : event.quiet === true); }
       }
+      if (event.event === "input-error" && channel.gesture) {
+        channel.gesture.error = typeof event.message === "string" ? event.message : "Simulator input failed.";
+      }
       if (event.event === "input" && typeof event.available === "boolean") {
         channel.input = { available: event.available, ...(typeof event.message === "string" ? { message: event.message } : {}) };
       }
@@ -506,26 +741,37 @@ export class SimulatorVideo {
     for (const client of channel.clients) {
       if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ type: "error", message }));
     }
-    for (const relay of channel.relays) this.stopRelay(relay, new Error(message));
-    this.stopChannel(channel);
+    this.stopChannel(channel, new Error(message));
+  }
+
+  private releaseInput(channel: Channel, streamId: string) {
+    if (!channel.sequences.delete(streamId)) return;
+    if (this.channels.get(channel.key) === channel && channel.gesture?.owner === streamId && (channel.clients.size || channel.relays.size)) {
+      void this.cancel(channel).catch(error => this.fail(channel, error.message));
+    }
   }
 
   private releaseClient(channel: Channel, client: WebSocket) {
     channel.clients.delete(client);
+    this.releaseInput(channel, this.socketIds.get(client)!);
     channel.waitingForKey.delete(client);
     if (!channel.clients.size && !channel.relays.size) this.stopChannel(channel);
   }
 
-  private stopChannel(channel: Channel) {
+  private stopChannel(channel: Channel, failure?: Error) {
     if (this.channels.get(channel.key) !== channel) return;
     this.channels.delete(channel.key);
     clearInterval(channel.heartbeat);
     clearTimeout(channel.startup);
     channel.pacer?.close();
-    for (const pending of channel.settles.values()) { clearTimeout(pending.timer); pending.reject(new Error("Simulator video stopped while settling.")); }
+    for (const [id, pending] of channel.settles) {
+      clearTimeout(pending.timer);
+      pending.reject(failure ?? new Error(channel.gesture?.request === id ? "Simulator input stopped." : "Simulator video stopped while settling."));
+    }
     channel.settles.clear();
+    channel.gesture = undefined;
     for (const client of channel.clients) client.close(1000, "Simulator video stopped.");
-    for (const relay of channel.relays) this.stopRelay(relay);
+    for (const relay of channel.relays) this.stopRelay(relay, failure);
     const process = channel.process;
     if (process && process.exitCode === null) {
       process.stdin.end();

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { keyboardTextLimit } from "./keyboard-schema.js";
 import type { ScreenElement } from "./elements.js";
 
 /** Tool results carry the raw accessibility tree here for the viewer, outside model context. */
@@ -14,6 +15,7 @@ export const deviceSchema = z.object({
   id: z.string(),
   name: z.string(),
   kind: z.enum(["simulator", "device"]),
+  family: z.enum(["phone", "tablet", "watch", "tv", "vision"]).optional(),
   platform: z.string(),
   runtime: z.string(),
   state: z.string(),
@@ -55,6 +57,7 @@ export type SessionOrigin = "new" | "this-server" | "sim-stage" | "other-tool";
 export type ConnectedSession = Session & { origin: SessionOrigin; observation: Capture };
 
 export interface HubState {
+  simulatorTypes?: Array<{ name: string; runtimes: string[] }>;
   devices: Device[];
   sessions: Session[];
   warnings: string[];
@@ -77,6 +80,8 @@ export type ScreenshotMode = z.infer<typeof screenshotModeSchema>;
 export interface Capture {
   session: Session;
   capturedAt: string;
+  /** For actions that requested settling, whether the final observation was quiet. */
+  settled?: boolean;
   /** Absent when the caller's screenshot mode left the image out. */
   screenshot?: Screenshot;
   coordinateSpace: { width: number; height: number };
@@ -107,14 +112,25 @@ export const elementTargetSchema = z.object({
 export type ElementTarget = z.infer<typeof elementTargetSchema>;
 const coordinateTarget = (action: { x?: number; y?: number; element?: ElementTarget }) =>
   (action.x === undefined) === (action.y === undefined) && !(action.element && action.x !== undefined);
+export const minStreamDimension = 320;
+export const maxStreamDimension = 8192;
+
+const pathPoint = z.object({ x: point, y: point });
+const pathPoints = z.array(pathPoint.extend({
+  second: pathPoint.optional(),
+  dt: z.number().int().min(0).max(1000).describe("Milliseconds since the previous point. Start at zero."),
+})).min(2).max(256)
+  .refine(points => points[0]?.dt === 0 && points.reduce((sum, p) => sum + p.dt, 0) <= 5000, "Start at 0 ms and keep the gesture within five seconds.")
+  .refine(points => points.every(p => Boolean(p.second) === Boolean(points[0]?.second)), "Use the same number of contacts throughout.");
 export const actionSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("tap"), x: point.optional(), y: point.optional(), element: elementTargetSchema.optional(), clickCount: z.union([z.literal(1), z.literal(2)]).optional(), duration: z.number().min(0.1).max(5).optional() })
     .refine(coordinateTarget, "Provide an element target or both x and y.")
     .refine(action => action.clickCount !== 2 || action.duration === undefined, "A double tap cannot also have a hold duration."),
+  z.object({ type: z.literal("path"), points: pathPoints }),
   z.object({ type: z.literal("swipe"), x: point, y: point, toX: point, toY: point, duration: z.number().min(0.1).max(5).default(0.4) }),
   z.object({ type: z.literal("scroll"), direction: z.enum(["up", "down", "left", "right"]), x: point.optional(), y: point.optional(), element: elementTargetSchema.optional(), distance: z.number().min(0.1).max(1).default(0.6) })
     .refine(coordinateTarget, "Provide an element target or both x and y."),
-  z.object({ type: z.literal("type"), text: z.string().min(1).max(10000), x: point.optional(), y: point.optional(), element: elementTargetSchema.optional() })
+  z.object({ type: z.literal("type"), text: z.string().min(1).max(keyboardTextLimit), x: point.optional(), y: point.optional(), element: elementTargetSchema.optional() })
     .refine(coordinateTarget, "Provide an element target or both x and y."),
   z.object({ type: z.literal("pressKey"), key: z.enum(["Return", "Tab", "Backspace", "Home", "Lock", "VolumeUp", "VolumeDown"]) }),
   z.object({ type: z.literal("button"), button: z.enum(["home", "lock", "volumeUp", "volumeDown"]) }),
@@ -138,7 +154,10 @@ export interface DeviceActivity {
 
 /** Live simulator input; x and y are fractions of the displayed video frame. */
 export const liveInputSchema = z.union([
-  z.object({ type: z.enum(["down", "move", "up", "cancel"]), x: fraction, y: fraction, dt: elapsed }),
+  z.object({
+    type: z.enum(["down", "move", "up", "cancel"]), x: fraction, y: fraction, dt: elapsed,
+    second: z.object({ x: fraction, y: fraction }).optional().describe("Second simultaneous contact, normalized to the same frame. Add or lift this finger on a move."),
+  }),
   z.object({ type: z.literal("home"), dt: elapsed }),
 ]);
 export type LiveInput = z.infer<typeof liveInputSchema>;

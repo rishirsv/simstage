@@ -1,7 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { screenToDevicePoint, screenElementRect, elementAtPoint } from "../src/screen-mapping.js";
+import { screenToDevicePoint, screenElementRect, elementAtPoint, physicalScale } from "../src/screen-mapping.js";
 import type { ScreenElement } from "../src/elements.js";
+
+test("Physical size identifies equal-resolution displays despite a menu bar and negative origin", () => {
+  const screen = { width: 1440, height: 900, dpr: 2 };
+  const displays = [
+    { x: 0, y: 0, width: 1440, height: 900, pixelsPerPoint: 1.5 },
+    { x: -1440, y: -100, width: 1440, height: 900, pixelsPerPoint: 2.5 },
+  ];
+  assert.equal(physicalScale(displays, { ...screen, availLeft: -1440, availTop: -76 }), 1.25);
+  assert.throws(() => physicalScale(displays, screen), /identify/);
+  assert.equal(physicalScale([displays[0]], screen), 0.75);
+  assert.throws(() => physicalScale([displays[0]], { ...screen, availLeft: -1440, availTop: -76 }), /identify/);
+  assert.throws(() => physicalScale([{ ...displays[0], pixelsPerPoint: 0 }], screen), /physical size/);
+});
 
 test("landscape input maps independently along both axes and clamps a drag outside the screen", () => {
   const screen = { left: 20, top: 40, width: 478, height: 220 };

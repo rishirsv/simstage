@@ -6,6 +6,8 @@ Inputs use bounded schemas, accessibility refs require current snapshots, and de
 
 Device actions can change data or submit information in the foreground app. Tool annotations describe those effects; the host must enforce its confirmation and authorization rules. A local server cannot prove that the host displayed a confirmation.
 
+Use a trusted local host. The viewer requests clipboard write permission for explicit transfers to the Mac. Only import sample files and install trusted iOS simulator builds. The native chooser selects the app bundle on the Mac. The host can process file transfers, clipboard text and URLs. A URL can launch an app or contact an external service on the simulator. Review screenshots, recordings and step exports before sharing.
+
 ## Report a problem
 
 Use [private vulnerability reporting](https://github.com/rishirsv/simstage/security/advisories/new) if it is enabled. Otherwise open a minimal issue asking for a private reporting channel; omit exploit details, credentials, real screenshots and personal data until a private channel is established. Do not test an exploit against another person's device or account.

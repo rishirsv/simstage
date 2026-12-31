@@ -10,7 +10,9 @@ import type { AppleHub } from "./apple.js";
 import { DeviceConflictError } from './session-registry.js';
 import { SessionExpiredError } from "./apple.js";
 import { formatElement, redactSecureFieldValues } from "./elements.js";
-import { actionSchema, DATA_META_KEY, HIERARCHY_META_KEY, liveInputSchema, settingsSchema, type Capture, type CaptureState, type ConnectedSession, type Device, type HubState } from "./shared.js";
+import { actionSchema, DATA_META_KEY, HIERARCHY_META_KEY, liveInputSchema, maxStreamDimension, minStreamDimension, settingsSchema, type Capture, type CaptureState, type ConnectedSession, type Device, type HubState } from "./shared.js";
+import { keyboardInputSchema } from "./keyboard-schema.js";
+import { deviceOperationSchema } from "./device-ops-shared.js";
 import { computerAction, computerInputs, screenshotOption, type ComputerToolName } from "./computer.js";
 export { DATA_META_KEY, HIERARCHY_META_KEY };
 
@@ -19,9 +21,11 @@ const icons: Icon[] = (["light", "dark"] as const).map(theme => ({
   src: `data:image/svg+xml;base64,${Buffer.from(sidebarIcon).toString("base64")}`,
   mimeType: "image/svg+xml", sizes: ["any"], theme,
 }));
-export type Hub = Pick<AppleHub, "status" | "connect" | "capture" | "frame" | "stream" | "streamRead" | "streamStop" | "input" | "action" | "settings" | "disconnect" | "createSimulator" | "deleteSimulator" | "claimSimulator" | "close">;
+export type Hub = Pick<AppleHub, "status" | "connect" | "capture" | "frame" | "stream" | "streamRead" | "streamResize" | "streamStop" | "input" | "keyboard" | "utilities" | "action" | "settings" | "disconnect" | "createSimulator" | "deleteSimulator" | "claimSimulator" | "close">;
 const deviceId = z.string().min(1).max(200);
 const sessionId = z.string().uuid();
+const streamId = z.string().regex(/^[a-f0-9]{48}$/);
+const dimension = z.number().int().min(minStreamDimension).max(maxStreamDimension);
 const resolution = z.enum(["points", "full"]).optional().describe("Image size. Leave unset: the default sizes the screenshot in logical points so image pixels equal tap coordinates.");
 export const toolInputs = {
   ...computerInputs,
@@ -40,14 +44,17 @@ export const toolInputs = {
     name: z.string().min(1).max(100).optional().describe("Name for the new simulator; defaults to the type with \"(Sim Stage)\"."),
     connect: z.boolean().default(true).describe("Boot the simulator and open a session (default true)."),
   }).refine(value => Boolean(value.deviceType) !== Boolean(value.cloneFrom), "Choose either deviceType or cloneFrom."),
-  simulator_delete: z.object({ deviceId }),
+  simulator_delete: z.object({ deviceId, requireDisconnected: z.boolean().optional().describe("Refuse deletion if any local session is connected.") }),
   simulator_claim: z.object({ deviceId }),
-  device_capture: z.object({ sessionId, background: z.boolean().optional(), accessibilityEnabled: z.boolean().optional(), resolution, screenshot: screenshotOption }),
+  device_capture: z.object({ sessionId, background: z.boolean().optional(), accessibilityEnabled: z.boolean().optional(), updateAccessibilityPreference: z.boolean().optional().describe("Set false for a one-off capture without changing the viewer's accessibility preference."), resolution, screenshot: screenshotOption }),
   device_frame: z.object({ sessionId }),
-  device_stream: z.object({ sessionId, codec: z.enum(["hevc", "h264"]).default("h264"), maxDimension: z.number().int().min(320).max(8192).optional().describe("Longest encoded edge in pixels; the simulator's resolution when larger or unset.") }),
-  device_stream_read: z.object({ sessionId, streamId: z.string().regex(/^[a-f0-9]{48}$/), recover: z.boolean().optional() }),
-  device_stream_stop: z.object({ sessionId, streamId: z.string().regex(/^[a-f0-9]{48}$/) }),
-  device_input: z.object({ sessionId, events: z.array(liveInputSchema).min(1).max(64) }),
+  device_stream: z.object({ sessionId, codec: z.enum(["hevc", "h264"]).default("h264"), maxDimension: dimension.optional().describe("Longest encoded edge in pixels, limited by simulator resolution.") }),
+  device_stream_read: z.object({ sessionId, streamId, recover: z.boolean().optional() }),
+  device_stream_resize: z.object({ sessionId, streamId, maxDimension: dimension }),
+  device_stream_stop: z.object({ sessionId, streamId }),
+  device_keyboard: z.object({ sessionId, streamId: streamId.optional(), input: keyboardInputSchema }),
+  simulator_utilities: z.object({ sessionId, operation: deviceOperationSchema }),
+  device_input: z.object({ sessionId, streamId: streamId.optional(), sequence: z.int().positive().optional(), events: z.array(liveInputSchema).min(1).max(64) }),
   device_action: z.object({ sessionId, snapshot: z.number().int().positive().optional().describe("Snapshot from the current observation; required for element refs."), action: actionSchema, settle: z.boolean().optional().describe("Wait for animations to finish before observing (default true)."), resolution, screenshot: screenshotOption }).refine(value => !("element" in value.action && value.action.element?.ref) || value.snapshot !== undefined, "Element refs require the snapshot from the current observation."),
   device_settings: z.object({ sessionId, resolution, screenshot: screenshotOption, settings: settingsSchema.refine(value => Object.values(value).some(item => item !== undefined), "Choose at least one setting.").optional() }),
   device_disconnect: z.object({ sessionId }),
@@ -61,6 +68,7 @@ export function describeCapture(capture: Capture): string {
     `${session.device.name} (${session.device.kind}, ${session.device.runtime}) · session ${session.id}`,
     [capture.bundleId && `App: ${capture.bundleId}`, `Screen: ${coordinateSpace.width}×${coordinateSpace.height} pt`, capture.deviceOrientation && capture.deviceOrientation !== "Unknown" && `Orientation: ${capture.deviceOrientation}`, capture.snapshot !== undefined && `Snapshot: ${capture.snapshot}`].filter(Boolean).join(" · "),
   ];
+  if (capture.settled === false) lines.push("The screen may still be changing. Check the current state before the next action.");
   if (capture.settings && Object.keys(capture.settings).length) {
     lines.push(`Settings: ${Object.entries(capture.settings).map(([name, value]) => `${name} ${value}`).join(", ")}. Restore changed settings when finished.`);
   }
@@ -155,7 +163,7 @@ function connectionResult(session: ConnectedSession, prefix = ""): CallToolResul
     _meta: { ...result._meta, [DATA_META_KEY]: { id: session.id, device: session.device, accessibilityEnabled: session.accessibilityEnabled, origin: session.origin, observation } },
   };
 }
-export async function callHubTool(hub: Hub, name: string, args: unknown): Promise<CallToolResult> {
+export async function callHubTool(hub: Hub, name: string, args: unknown, signal?: AbortSignal): Promise<CallToolResult> {
   try {
     switch (name) {
       case "open_sim_stage": case "sim_stage_preferences": case "sim_stage_status": {
@@ -178,7 +186,7 @@ export async function callHubTool(hub: Hub, name: string, args: unknown): Promis
       }
       case "simulator_delete": {
         const input = toolInputs.simulator_delete.parse(args);
-        const device = await hub.deleteSimulator(input.deviceId);
+        const device = await hub.deleteSimulator(input.deviceId, input.requireDisconnected);
         return textResult(`Deleted ${device.name}.`, { deviceId: device.id, deleted: true });
       }
       case "simulator_claim": {
@@ -188,7 +196,8 @@ export async function callHubTool(hub: Hub, name: string, args: unknown): Promis
       }
       case "device_capture": {
         const input = toolInputs.device_capture.parse(args);
-        return captureResult(await hub.capture(input.sessionId, { ...(input.background === undefined ? {} : { background: input.background }), accessibilityEnabled: input.accessibilityEnabled, screenshot: input.screenshot, ...(input.resolution ? { resolution: input.resolution } : {}) }));
+        const { sessionId, ...options } = input;
+        return captureResult(await hub.capture(sessionId, options));
       }
       case "device_frame": {
         const input = toolInputs.device_frame.parse(args);
@@ -196,7 +205,12 @@ export async function callHubTool(hub: Hub, name: string, args: unknown): Promis
       }
       case "device_stream": {
         const input = toolInputs.device_stream.parse(args);
-        return dataResult(await hub.stream(input.sessionId, input.codec, input.maxDimension));
+        const stream = await hub.stream(input.sessionId, input.codec, input.maxDimension);
+        return dataResult({ ...stream, resizable: true });
+      }
+      case "device_stream_resize": {
+        const input = toolInputs.device_stream_resize.parse(args);
+        return dataResult({ accepted: hub.streamResize(input.sessionId, input.streamId, input.maxDimension) });
       }
       case "device_stream_read": {
         const input = toolInputs.device_stream_read.parse(args);
@@ -209,9 +223,18 @@ export async function callHubTool(hub: Hub, name: string, args: unknown): Promis
         await hub.streamStop(input.sessionId, input.streamId);
         return dataResult({ stopped: true });
       }
+      case "device_keyboard": {
+        const { sessionId, input, streamId } = toolInputs.device_keyboard.parse(args);
+        const text = await hub.keyboard(sessionId, input, streamId, signal);
+        return { content: [], structuredContent: text === undefined ? {} : { text } };
+      }
+      case "simulator_utilities": {
+        const { sessionId, operation } = toolInputs.simulator_utilities.parse(args);
+        return { content: [], structuredContent: await hub.utilities(sessionId, operation) };
+      }
       case "device_input": {
         const input = toolInputs.device_input.parse(args);
-        await hub.input(input.sessionId, input.events);
+        await hub.input(input.sessionId, input.events, input.streamId, input.sequence);
         return dataResult({ delivered: input.events.length });
       }
       case "device_action": {
@@ -225,7 +248,7 @@ export async function callHubTool(hub: Hub, name: string, args: unknown): Promis
       case "device_disconnect": {
         const input = toolInputs.device_disconnect.parse(args);
         await hub.disconnect(input.sessionId);
-        return textResult("Disconnected. The device stays as it is, and another chat or window sharing it keeps its session.", { sessionId: input.sessionId, disconnected: true });
+        return textResult("Disconnected. Temporary simulator controls may have been restored. Other chats and windows keep their sessions.", { sessionId: input.sessionId, disconnected: true });
       }
       case "simulator_get_state": {
         const input = computerInputs.simulator_get_state.parse(args);
@@ -242,9 +265,12 @@ export async function callHubTool(hub: Hub, name: string, args: unknown): Promis
       default: throw new Error(`Unknown device tool: ${name}`);
     }
   } catch (error) {
+    const message = error instanceof z.ZodError
+      ? error.issues.map(issue => issue.message).join(" ")
+      : error instanceof Error ? error.message : String(error);
     return {
       isError: true,
-      content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
+      content: [{ type: "text", text: message }],
       ...(error instanceof DeviceConflictError ? { _meta: { errorCode: error.code, deviceId: error.deviceId, owners: error.owners, ...(error.code === "DEVICE_BUSY" && name === "device_connect" ? { choices: ["choose-device", "create-simulator", "share-control"] } : {}) } } : {}),
       ...(error instanceof SessionExpiredError ? { _meta: { errorCode: error.code, sessionId: (args as { sessionId: string }).sessionId } } : {}),
     };
@@ -258,7 +284,14 @@ export async function appHtml(assetRoot: URL, preview = false): Promise<string> 
 
 export function createHubServer(hub: Hub, assetRoot: URL): McpServer {
   const server = new McpServer({ name: "sim-stage", version, icons }, { instructions: "Use open_sim_stage to show the device viewer. sim_stage_status lists sessions on this server, devices open in other Sim Stage chats or windows, and every device. Reuse a listed session ID, or device_connect a device: it boots a stopped simulator, reuses this server's session, or explicitly shares a busy device with share: true. Viewer selections stay on this server. To keep testing off the user's own simulator, simulator_create makes a fresh one (or clones a shut-down one); simulator_delete removes it afterwards. Observe before acting. Work in small verified steps: observe, act on one element by ref, then read the returned screen to confirm the result before the next step. Results are text-first: the element list describes the screen, and with the default screenshot: \"auto\" an image is attached only when the elements cannot describe it. Pass screenshot: \"always\" to judge layout, color or images. Coordinates are logical device points in coordinateSpace. accessibilityEnabled controls whether elements are exposed; it does not change iOS accessibility settings. Device operations pass through Apple's Xcode bridge. Restore changed settings and disconnect sessions when finished." });
-  registerAppResource(server, "Sim Stage", UI_URI, {}, async () => ({ contents: [{ uri: UI_URI, mimeType: RESOURCE_MIME_TYPE, text: await appHtml(assetRoot), _meta: { ui: { prefersBorder: false, csp: { connectDomains: [], resourceDomains: [], frameDomains: [] } } } }] }));
+  registerAppResource(server, "Sim Stage", UI_URI, {}, async () => ({ contents: [{
+    uri: UI_URI, mimeType: RESOURCE_MIME_TYPE, text: await appHtml(assetRoot),
+    _meta: { ui: {
+      prefersBorder: false,
+      permissions: { clipboardWrite: {} },
+      csp: { connectDomains: [], resourceDomains: [], frameDomains: [] },
+    } },
+  }] }));
   const definitions: { name: ToolName; title: string; description: string; readOnly: boolean; destructive?: boolean; openWorld?: boolean; appOnly?: boolean; opening?: OpenAIUiToolMetadata }[] = [
     { name: "open_sim_stage", title: "Sim Stage", description: "Open the local Sim Stage. View and control simulators or connected Apple devices beside the conversation.", readOnly: true, opening: { entrypoints: [{ type: "global" }, { type: "thread" }], preferredModelDisplayMode: "fullscreen" } },
     { name: "sim_stage_preferences", title: "Sim Stage settings", description: "Open Sim Stage device and accessibility controls.", readOnly: true, opening: { entrypoints: [{ type: "settings", searchTerms: ["device", "simulator", "accessibility"] }] } },
@@ -271,9 +304,12 @@ export function createHubServer(hub: Hub, assetRoot: URL): McpServer {
     { name: "device_frame", title: "Stream device frame", description: "Return a compressed screen-only frame for the live viewer. No accessibility hierarchy or settings.", readOnly: true, appOnly: true },
     { name: "device_stream", title: "Stream simulator video", description: "Start a stateful live hardware HEVC or H.264 simulator video connection for the viewer. Accessibility and device actions continue through MCP tools.", readOnly: false, appOnly: true },
     { name: "device_stream_read", title: "Read simulator video", description: "Read a bounded batch of native video access units through the host transport for the embedded viewer.", readOnly: true, appOnly: true },
+    { name: "device_stream_resize", title: "Resize simulator video", description: "Adjust the maximum encoded edge for an unshared live stream without suspending viewer input.", readOnly: false, appOnly: true },
     { name: "device_stream_stop", title: "Stop simulator video", description: "Release an embedded viewer's native video relay and revoke its stream capability.", readOnly: false, destructive: true, appOnly: true },
+    { name: "device_keyboard", title: "Simulator keyboard", description: "Deliver the viewer’s focused text, editing keys and explicit clipboard actions to a simulator.", readOnly: false, destructive: true, openWorld: true, appOnly: true },
+    { name: "simulator_utilities", title: "Simulator controls", description: "Manage presentation, local imports and apps on the selected simulator.", readOnly: false, destructive: true, openWorld: true, appOnly: true },
     { name: "device_input", title: "Live simulator input", description: "Deliver the viewer's live touches and Home presses to a simulator with running video. Coordinates are fractions of the displayed video frame; timing between events is preserved.", readOnly: false, destructive: true, openWorld: true, appOnly: true },
-    { name: "device_action", title: "Control device", description: "Act on the device, then return the resulting element list (and a screenshot per the screenshot option) after animations settle. Prefer element targets over coordinates: {\"type\":\"tap\",\"element\":{\"ref\":\"e12\"}} or {\"element\":{\"label\":\"General\",\"role\":\"Button\"}}. Refs require the snapshot from the latest capture or action result; selectors are resolved against a fresh observation. Other actions: type (optionally into an element, which is tapped first), scroll (direction is where the content goes: \"down\" reveals content below; optionally within an element), swipe with coordinates, button (home, lock, volumeUp, volumeDown), orientation, launchApp by bundle ID, openSettings. Coordinates are logical points and match pixels in the default screenshot.", readOnly: false, destructive: true, openWorld: true },
+    { name: "device_action", title: "Control device", description: "Act on the device, then return the resulting element list (and a screenshot per the screenshot option) after animations settle. Prefer element targets over coordinates: {\"type\":\"tap\",\"element\":{\"ref\":\"e12\"}} or {\"element\":{\"label\":\"General\",\"role\":\"Button\"}}. Refs require the snapshot from the latest capture or action result; selectors are resolved against a fresh observation. Other actions: type (optionally into an element, which is tapped first), scroll (direction is where the content goes: \"down\" reveals content below; optionally within an element), swipe with coordinates, path (simulators only, 2–256 logical {x,y,dt} points with optional second:{x,y} throughout, first dt zero then milliseconds between points, up to 5 seconds), button (home, lock, volumeUp, volumeDown), orientation, launchApp by bundle ID, openSettings. Coordinates are logical points and match pixels in the default screenshot.", readOnly: false, destructive: true, openWorld: true },
     { name: "device_settings", title: "Change device settings", description: "Change device appearance, Dynamic Type size, motion, transparency, or contrast through Apple's supported local tools. Settings persist on the selected device. Omit settings to refresh values changed outside Sim Stage. Returns the current screen and actual observed setting values when available.", readOnly: false, destructive: true },
     { name: "device_disconnect", title: "Disconnect device", description: "End the Apple interaction session and release its resources.", readOnly: false, destructive: true },
     { name: "simulator_get_state", title: "Observe simulator", description: "Simulator computer use: get the selected simulator's accessibility elements, logical point coordinates and snapshot, with a screenshot when the elements cannot describe the screen or screenshot is \"always\". Use element numbers or refs with this snapshot for input. Observations do not change the viewer's accessibility preference. Requires a device_connect session for a simulator.", readOnly: true },
@@ -297,7 +333,7 @@ export function createHubServer(hub: Hub, assetRoot: URL): McpServer {
         ...(definition.opening ? { "openai/ui": definition.opening } : {}),
       },
     };
-    registerAppTool(server, definition.name, config, (args: unknown) => callHubTool(hub, definition.name, args));
+    registerAppTool(server, definition.name, config, (args: unknown, extra: { signal: AbortSignal }) => callHubTool(hub, definition.name, args, extra.signal));
     tools.push({ ...config, name: definition.name, inputSchema: z.toJSONSchema(config.inputSchema, { io: "input", target: "draft-7" }) as Tool["inputSchema"] });
   }
   // McpServer's registration drops icons; publish the complete standard Tool metadata.

@@ -15,7 +15,7 @@ test("touch mapping accepts scaled frames and rejects the preceding rotation", (
   assert.equal(coordinateSpaceMatchesFrame({ width: 0, height: 956 }, { width: 1320, height: 2868 }), false);
 });
 
-function fakeBrowser(run: (browser: { decoder: () => FakeDecoder; socket: () => FakeSocket; canvas: HTMLCanvasElement; draws: unknown[]; decoders: FakeDecoder[]; sockets: FakeSocket[]; timers: Map<number, { callback: () => void; delay: number }>; paint: () => void }) => void | Promise<void>, options: { socketError?: Error; decodeInTasks?: boolean; now?: () => number } = {}): void | Promise<void> {
+function fakeBrowser(run: (browser: { decoder: () => FakeDecoder; socket: () => FakeSocket; canvas: HTMLCanvasElement; draws: unknown[]; decoders: FakeDecoder[]; sockets: FakeSocket[]; timers: Map<number, { callback: () => void; delay: number }>; paint: () => void }) => void | Promise<void>, options: { socketError?: Error; decodeInTasks?: boolean; desynchronized?: boolean; now?: () => number } = {}): void | Promise<void> {
   frameId = 0;
   let decoder: FakeDecoder;
   let socket: FakeSocket;
@@ -58,7 +58,7 @@ function fakeBrowser(run: (browser: { decoder: () => FakeDecoder; socket: () => 
   };
   const previous = Object.keys(replacements).map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
   for (const [name, value] of Object.entries(replacements)) Object.defineProperty(globals, name, { value, configurable: true, writable: true });
-  const canvas = { width: 0, height: 0, getContext: () => ({ drawImage: (frame: unknown) => { draws.push(frame); } }) } as unknown as HTMLCanvasElement;
+  const canvas = { width: 0, height: 0, getContext: () => ({ getContextAttributes: () => ({ desynchronized: options.desynchronized }), drawImage: (frame: unknown) => { draws.push(frame); } }) } as unknown as HTMLCanvasElement;
   const restore = () => {
     for (const [name, descriptor] of previous) {
       if (descriptor) Object.defineProperty(globals, name, descriptor);
@@ -521,4 +521,68 @@ test("a codec-chain reset identifies the frame that triggered it within a receiv
     assert.deepEqual(events.filter(event => event.phase === "received").map(event => event.id), [first.id, last.id]);
     player.stop(); reads.shift()?.([]);
   }, { now: () => 0 });
+});
+
+test("a desynchronized canvas renders immediately, skips omitted frames and never regresses to a late output", () => {
+  fakeBrowser(browser => {
+    const events: string[] = [];
+    const player = new SimulatorVideoPlayer(browser.canvas, { sessionId: "session", url: "ws://local", codec: "avc1.42E01F", fps: 60 },
+      () => {}, error => assert.fail(error.message), undefined, event => events.push(event.phase));
+    const decoderFrame = (index: number) => ({
+      timestamp: browser.decoder().chunks[index]!.init.timestamp, displayWidth: 440, displayHeight: 956, close() {},
+    } as unknown as VideoFrame);
+    try {
+      player.start();
+      browser.socket().sendFrame(keyframe);
+      browser.socket().sendFrame(delta);
+      const newest = decoderFrame(1);
+      browser.decoder().callbacks.output(newest);
+      assert.equal(browser.draws[0], newest, "an isolated output doesn't wait for a repaint");
+      assert.ok(events.includes("decoder-drop"));
+      browser.decoder().callbacks.output(decoderFrame(0));
+      browser.paint();
+      assert.equal(browser.draws.length, 1);
+      assert.ok(events.includes("present"));
+    } finally { player.stop(); }
+  }, { desynchronized: true });
+});
+
+test("an expired relay prefix does not discard a fresh keyframe already in the response", async () => {
+  await fakeBrowser(async browser => {
+    const reads: boolean[] = [];
+    const events: string[] = [];
+    const fresh = [envelope(delta, 600), envelope(keyframe), envelope(delta)];
+    const player = new SimulatorVideoPlayer(browser.canvas, { sessionId: "session", url: "unused", codec: "avc1.42E01F", fps: 60 },
+      () => {}, error => assert.fail(error.message), {
+        read(recovery) {
+          reads.push(!!recovery);
+          return reads.length === 1 ? Promise.resolve(fresh) : new Promise(() => {});
+        }, stop() {},
+      }, event => events.push(event.phase));
+    try {
+      player.start();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual(browser.decoder().chunks.map(chunk => chunk.init.type), ["key", "delta"]);
+      assert.deepEqual(reads, [false, false]);
+      assert.ok(events.includes("stale-drop"));
+      assert.ok(!events.includes("keyframe-request"));
+    } finally { player.stop(); }
+  });
+});
+
+test("a failing optional observer leaves the stream and decoder usable", () => {
+  fakeBrowser(browser => {
+    let calls = 0;
+    const player = new SimulatorVideoPlayer(browser.canvas, { sessionId: "session", url: "ws://local", codec: "avc1.42E01F", fps: 60 },
+      () => {}, error => assert.fail(error.message), undefined, () => { calls++; throw new Error("Diagnostic sink failed."); });
+    try {
+      player.start();
+      browser.socket().sendFrame(keyframe);
+      browser.decoder().callbacks.output({ timestamp: browser.decoder().chunks[0]!.init.timestamp, displayWidth: 440, displayHeight: 956, close() {} } as unknown as VideoFrame);
+      browser.paint();
+      assert.equal(calls, 1);
+      assert.equal(browser.draws.length, 1);
+      assert.equal(browser.socket().closes, 0);
+    } finally { player.stop(); }
+  });
 });

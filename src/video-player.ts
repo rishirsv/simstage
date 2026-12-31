@@ -7,12 +7,16 @@ export interface SimulatorStream {
   codec: string;
   fps: number;
   streamId?: string;
+  resizable?: boolean;
   format?: VideoCodec;
 }
 
 /** Server age plus conservative response-delivery bound; the browser adds only its local monotonic elapsed. */
 export interface SimulatorVideoFrame { id: number; capturedAtUnixMs: number; ageMs: number; data: Uint8Array }
-export interface VideoMilestone { phase: "received" | "decode-start" | "decode" | "draw" | "present" | "stale-drop" | "reset" | "keyframe-request"; id: number; capturedAtUnixMs: number; ageMs: number; at: number }
+export interface VideoMilestone { phase: "received" | "decode-start" | "decode" | "draw" | "present" | "coalesced" | "decoder-drop" | "stale-drop" | "reset" | "keyframe-request"; id: number; capturedAtUnixMs: number; ageMs: number; at: number }
+
+type FrameTiming = Omit<SimulatorVideoFrame, "data">;
+type Delivery = { frame: FrameTiming; receivedAt: number };
 
 export interface SimulatorVideoTransport {
   /** One item is one Annex B access unit; reads wait for a bounded video batch. */
@@ -44,25 +48,26 @@ export class SimulatorVideoPlayer {
   private ageTimer: ReturnType<typeof setTimeout> | undefined;
   private paint: number | undefined;
   private present: number | undefined;
-  private latestFrame: { frame: VideoFrame; metadata?: SimulatorVideoFrame; receivedAt: number } | undefined;
-  private metadata = new Map<number, { frame: SimulatorVideoFrame; receivedAt: number }>();
-  private recover = false;
-  private lastReceived: { frame: Pick<SimulatorVideoFrame, "id" | "capturedAtUnixMs" | "ageMs">; receivedAt: number } | undefined;
+  private latestFrame: { frame: VideoFrame; metadata: FrameTiming; receivedAt: number } | undefined;
+  private metadata = new Map<number, Delivery>();
+  private recover: Delivery | undefined;
+  private readonly immediate: boolean;
   private readonly context: CanvasRenderingContext2D;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
-    private readonly stream: SimulatorStream,
+    readonly stream: SimulatorStream,
     private readonly onFrame: (dimensions: { width: number; height: number }) => void,
     private readonly onError: (error: Error) => void,
     private readonly transport?: SimulatorVideoTransport,
-    private readonly milestone?: (event: VideoMilestone) => void,
+    public onmilestone?: (event: VideoMilestone) => void,
   ) {
     this.codec = stream.codec;
     if (typeof VideoDecoder === "undefined" || typeof EncodedVideoChunk === "undefined") throw new Error("This viewer does not support live simulator video. Open it in a browser with WebCodecs support.");
     const context = canvas.getContext("2d", { alpha: false, desynchronized: true });
     if (!context) throw new Error("The viewer could not create a video canvas.");
     this.context = context;
+    this.immediate = context.getContextAttributes?.().desynchronized === true;
   }
 
   start() {
@@ -71,12 +76,26 @@ export class SimulatorVideoPlayer {
       this.decoder = new VideoDecoder({
         output: frame => {
           const metadata = this.metadata.get(frame.timestamp);
-          this.metadata.delete(frame.timestamp);
           if (this.stopped || !metadata) { frame.close(); return; }
+          // Native frame reordering is disabled. Retire skipped timestamps so
+          // a decoder that omits a frame cannot keep it alive indefinitely.
+          for (const [timestamp, pending] of this.metadata) {
+            this.metadata.delete(timestamp);
+            if (timestamp === frame.timestamp) break;
+            this.record("decoder-drop", pending.frame, pending.receivedAt);
+          }
           this.record("decode", metadata.frame, metadata.receivedAt);
-          this.latestFrame?.frame.close();
+          if (this.latestFrame) {
+            this.record("coalesced", this.latestFrame.metadata, this.latestFrame.receivedAt);
+            this.latestFrame.frame.close();
+          }
           this.latestFrame = { frame, metadata: metadata.frame, receivedAt: metadata.receivedAt };
-          if (this.paint === undefined) this.paint = requestAnimationFrame(() => this.drawLatest());
+          // A low-latency canvas can submit immediately. Still coalesce bursts
+          // and wait for the newest output when the decoder has a backlog.
+          if (this.paint === undefined) {
+            if (this.immediate && !this.metadata.size) this.drawLatest();
+            else this.paint = requestAnimationFrame(() => this.drawLatest());
+          }
         },
         error: error => this.fail(new Error(`Live video decoder failed: ${error.message}`)),
       });
@@ -127,7 +146,7 @@ export class SimulatorVideoPlayer {
     this.latestFrame?.frame.close();
     this.latestFrame = undefined;
     this.metadata.clear();
-    this.lastReceived = undefined;
+    this.recover = undefined;
     this.transport?.stop();
     const socket = this.socket;
     this.socket = undefined;
@@ -149,17 +168,18 @@ export class SimulatorVideoPlayer {
     try {
       while (!this.stopped) {
         const recovery = this.recover;
-        this.recover = false;
-        const frames = await this.transport!.read(recovery);
+        this.recover = undefined;
+        if (recovery) this.record("keyframe-request", recovery.frame, recovery.receivedAt);
+        const frames = await this.transport!.read(!!recovery);
         if (this.stopped) return;
         const receivedAt = performance.now();
         for (const frame of frames) this.received(frame, receivedAt);
         for (const frame of frames) {
           if (this.stopped) return;
-          if (this.age(frame, receivedAt) > VIDEO_MAX_FRAME_AGE_MS) { this.resetChain(true, { frame, receivedAt }); break; }
-          if (this.decoder!.decodeQueueSize >= 4) await this.waitForDecoder(frame, receivedAt);
-          if (this.stopped) return;
-          if (this.age(frame, receivedAt) > VIDEO_MAX_FRAME_AGE_MS) { this.resetChain(true, { frame, receivedAt }); break; }
+          if (this.decoder!.decodeQueueSize >= 4 && this.age(frame, receivedAt) <= VIDEO_MAX_FRAME_AGE_MS) {
+            await this.waitForDecoder(frame, receivedAt);
+            if (this.stopped) return;
+          }
           this.decode(frame, receivedAt);
         }
       }
@@ -168,20 +188,21 @@ export class SimulatorVideoPlayer {
 
   private age(frame: Pick<SimulatorVideoFrame, "ageMs">, receivedAt: number) { return frame.ageMs + performance.now() - receivedAt; }
 
-  private resetChain(requestKeyframe = true, stale?: { frame: SimulatorVideoFrame; receivedAt: number }) {
-    if (stale) this.record("stale-drop", stale.frame, stale.receivedAt);
-    const tracked = stale ?? this.lastReceived;
-    if (tracked?.frame) {
-      this.record("reset", tracked.frame, tracked.receivedAt);
-      if (requestKeyframe) this.record("keyframe-request", tracked.frame, tracked.receivedAt);
-    }
+  private resetChain(frame: FrameTiming, receivedAt: number, requestKeyframe: boolean) {
+    this.record("reset", frame, receivedAt);
     if (this.decoder!.state === "configured") this.decoder!.reset();
     this.metadata.clear();
     this.latestFrame?.frame.close();
     this.latestFrame = undefined;
     this.waitingForKey = true;
-    this.recover = requestKeyframe;
-    if (requestKeyframe && this.socket?.readyState === WebSocket.OPEN) this.socket.send("keyframe");
+    if (!requestKeyframe) return;
+    if (this.transport) {
+      // A later keyframe in the same batch can satisfy this before our next read.
+      this.recover = { frame, receivedAt };
+    } else if (this.socket?.readyState === WebSocket.OPEN) {
+      this.socket.send("keyframe");
+      this.record("keyframe-request", frame, receivedAt);
+    }
   }
 
   private waitForDecoder(frame: SimulatorVideoFrame, receivedAt: number) {
@@ -203,11 +224,20 @@ export class SimulatorVideoPlayer {
   }
 
   private received(frame: SimulatorVideoFrame, receivedAt: number) {
+    if (!Number.isSafeInteger(frame.id) || frame.id < 0 || !Number.isSafeInteger(frame.capturedAtUnixMs) || frame.capturedAtUnixMs < 0 ||
+        !Number.isFinite(frame.ageMs) || frame.ageMs < 0) throw new Error("Invalid video frame timing.");
     this.record("received", frame, receivedAt);
   }
 
-  private record(phase: VideoMilestone["phase"], frame: Pick<SimulatorVideoFrame, "id" | "capturedAtUnixMs" | "ageMs">, receivedAt: number) {
-    this.milestone?.({ phase, id: frame.id, capturedAtUnixMs: frame.capturedAtUnixMs, ageMs: this.age(frame, receivedAt), at: performance.now() });
+  private record(phase: VideoMilestone["phase"], frame: FrameTiming, receivedAt: number) {
+    if (!this.onmilestone) return;
+    const at = performance.now();
+    try {
+      this.onmilestone({ phase, id: frame.id, capturedAtUnixMs: frame.capturedAtUnixMs, ageMs: frame.ageMs + at - receivedAt, at });
+    } catch (error) {
+      this.onmilestone = undefined;
+      console.warn("Video diagnostics stopped.", error);
+    }
   }
 
   private drawLatest() {
@@ -218,18 +248,23 @@ export class SimulatorVideoPlayer {
     const { frame, metadata, receivedAt } = latest;
     try {
       if (this.stopped) return;
-      if (metadata && this.age(metadata, receivedAt) > VIDEO_MAX_FRAME_AGE_MS) { this.resetChain(true, { frame: metadata, receivedAt }); this.resumeDecode?.(); return; }
+      if (this.age(metadata, receivedAt) > VIDEO_MAX_FRAME_AGE_MS) {
+        this.record("stale-drop", metadata, receivedAt);
+        this.resetChain(metadata, receivedAt, true);
+        this.resumeDecode?.();
+        return;
+      }
       if (this.canvas.width !== frame.displayWidth || this.canvas.height !== frame.displayHeight) {
         this.canvas.width = frame.displayWidth;
         this.canvas.height = frame.displayHeight;
       }
       this.context.drawImage(frame, 0, 0);
-      if (metadata) this.record("draw", metadata, receivedAt);
+      this.record("draw", metadata, receivedAt);
       this.onFrame({ width: frame.displayWidth, height: frame.displayHeight });
       if (!this.stopped) {
         this.armWatchdog(5000);
-        if (metadata) {
-          // A following animation frame confirms a rendering opportunity after the canvas draw.
+        if (this.onmilestone) {
+          // A following animation frame is a rendering opportunity, not a scanout timestamp.
           if (this.present !== undefined) cancelAnimationFrame(this.present);
           this.present = requestAnimationFrame(() => { this.present = undefined; if (!this.stopped) this.record("present", metadata, receivedAt); });
         }
@@ -240,29 +275,32 @@ export class SimulatorVideoPlayer {
 
   private decode(frame: SimulatorVideoFrame, receivedAt: number) {
     const { id, capturedAtUnixMs, ageMs } = frame;
-    this.lastReceived = { frame: { id, capturedAtUnixMs, ageMs }, receivedAt };
+    const timing = { id, capturedAtUnixMs, ageMs };
     const data = frame.data;
-    if (this.age(frame, receivedAt) > VIDEO_MAX_FRAME_AGE_MS) { this.resetChain(true, { frame, receivedAt }); return; }
+    if (this.age(frame, receivedAt) > VIDEO_MAX_FRAME_AGE_MS) {
+      this.record("stale-drop", timing, receivedAt);
+      if (!this.recover) this.resetChain(timing, receivedAt, true);
+      return;
+    }
     const decoder = this.decoder!;
     const unit = inspectVideoAccessUnit(data, this.stream.format ?? "h264");
     if (!unit.hasPicture) return;
-    if (unit.codec && unit.codec !== this.codec) {
-      this.codec = unit.codec;
-      this.resetChain(!unit.keyFrame || !unit.hasParameterSets);
+    const completeKey = unit.keyFrame && unit.hasParameterSets;
+    // Under backpressure a complete incoming keyframe is the recovery point.
+    if ((unit.codec && unit.codec !== this.codec) || decoder.decodeQueueSize > 4) {
+      if (unit.codec) this.codec = unit.codec;
+      this.resetChain(timing, receivedAt, !completeKey);
     }
-    // A slow renderer catches up at the next IDR instead of accumulating latency.
-    if (decoder.decodeQueueSize > 4) {
-      this.resetChain();
-    }
-    if (this.waitingForKey && (!unit.keyFrame || !unit.hasParameterSets)) return;
+    if (this.waitingForKey && !completeKey) return;
     // The descriptor codec is provisional; configure from the actual SPS only
     // once a complete keyframe can start decoding.
     if (decoder.state === "unconfigured") this.configure();
     this.waitingForKey = false;
-    if (unit.keyFrame && unit.hasParameterSets) this.recover = false;
+    if (completeKey) this.recover = undefined;
     // Native IDs are monotonic per encoder. Gaps retain identity when recovery skips frames.
     const timestamp = frame.id * Math.round(1_000_000 / this.stream.fps);
-    this.metadata.set(timestamp, { frame, receivedAt });
+    if (!Number.isSafeInteger(timestamp)) throw new Error("Invalid video frame timestamp.");
+    this.metadata.set(timestamp, { frame: timing, receivedAt });
     this.record("decode-start", frame, receivedAt);
     decoder.decode(new EncodedVideoChunk({ type: unit.keyFrame ? "key" : "delta", timestamp, data }));
   }

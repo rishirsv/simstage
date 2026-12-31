@@ -25,6 +25,9 @@ function fakeHub(): { hub: Hub; calls: unknown[] } {
     async stream(id, format = "h264", maxDimension) { calls.push(["stream", id, format, ...(maxDimension ? [maxDimension] : [])]); return { sessionId: id, url: "ws://127.0.0.1:5555/video/test", format, codec: format === "hevc" ? "hev1.1.6.L150.B0" : "avc1.42E01F", fps: 60 }; },
     async streamRead(id, streamId) { calls.push(["streamRead", id, streamId]); return { sessionId: id, streamId, sequence: 0, frames: [{ id: 1, capturedAtUnixMs: 0, ageMs: 0, data: "encoded-video-frame" }], active: true }; },
     async streamStop(id, streamId) { calls.push(["streamStop", id, streamId]); },
+    streamResize(id, streamId, size) { calls.push(["streamResize", id, streamId, size]); return true; },
+    async keyboard(id, input) { calls.push(["keyboard", id, input]); return input.type === "getClipboard" ? "Probe text" : undefined; },
+    async utilities(id, operation) { calls.push(["utilities", id, operation]); return {}; },
     async input(id, events) { calls.push(["input", id, events]); },
     async action(id, action, options) { calls.push(["action", id, action, options]); return frame(); },
     async settings(id, settings, options) { calls.push(["settings", id, settings, ...(options ? [options] : [])]); return frame(); },
@@ -138,6 +141,8 @@ test("disabling the hierarchy passes the view preference through and omits tree 
   assert.equal(result._meta?.[HIERARCHY_META_KEY], undefined);
   assert.equal((result._meta?.[DATA_META_KEY] as Record<string, unknown>).hierarchy, undefined);
   assert.equal(JSON.stringify(result.content).includes("Window"), false);
+  await callHubTool(hub, "device_capture", { sessionId: session.id, accessibilityEnabled: false, updateAccessibilityPreference: false, resolution: "full", screenshot: "always" });
+  assert.deepEqual(calls.at(-1), ["capture", session.id, { accessibilityEnabled: false, updateAccessibilityPreference: false, resolution: "full", screenshot: "always" }]);
 });
 
 test("embedded native video batches stay in app metadata and stop is scoped", async () => {
@@ -147,8 +152,9 @@ test("embedded native video batches stay in app metadata and stop is scoped", as
   assert.deepEqual(result._meta?.["sim-stage/video"], { sessionId: session.id, streamId, sequence: 0, frames: [{ id: 1, capturedAtUnixMs: 0, ageMs: 0, data: "encoded-video-frame" }], active: true });
   assert.equal(JSON.stringify(result.content).includes("encoded-video-frame"), false);
   assert.equal(result.structuredContent, undefined);
+  assert.equal((await callHubTool(hub, "device_stream_resize", { sessionId: session.id, streamId, maxDimension: 768 })).structuredContent?.accepted, true);
   assert.equal((await callHubTool(hub, "device_stream_stop", { sessionId: session.id, streamId })).isError, undefined);
-  assert.deepEqual(calls, [["streamRead", session.id, streamId], ["streamStop", session.id, streamId]]);
+  assert.deepEqual(calls, [["streamRead", session.id, streamId], ["streamResize", session.id, streamId, 768], ["streamStop", session.id, streamId]]);
   calls.length = 0;
   assert.equal((await callHubTool(hub, "device_stream_read", { sessionId: session.id, streamId: "invalid" })).isError, true);
   assert.deepEqual(calls, []);
@@ -242,11 +248,15 @@ test("MCP discovery advertises native host entrypoints and opening accepts empty
     const streaming = tools.find(tool => tool.name === "device_frame")!;
     assert.deepEqual((streaming._meta?.ui as Record<string, unknown>).visibility, ["app"]);
     assert.deepEqual((tools.find(tool => tool.name === "device_stream")!._meta?.ui as Record<string, unknown>).visibility, ["app"]);
-    for (const name of ["device_stream_read", "device_stream_stop", "device_input"]) {
+    for (const name of ["device_stream_read", "device_stream_resize", "device_stream_stop", "device_input", "device_keyboard", "simulator_utilities"]) {
       assert.deepEqual((tools.find(tool => tool.name === name)!._meta?.ui as Record<string, unknown>).visibility, ["app"]);
     }
     const resource = await client.readResource({ uri: UI_URI });
-    assert.deepEqual(resource.contents[0]._meta?.ui, { prefersBorder: false, csp: { connectDomains: [], resourceDomains: [], frameDomains: [] } });
+    assert.deepEqual(resource.contents[0]._meta?.ui, {
+      prefersBorder: false,
+      permissions: { clipboardWrite: {} },
+      csp: { connectDomains: [], resourceDomains: [], frameDomains: [] },
+    });
     for (const name of ["device_capture", "device_connect", "simulator_scroll"]) {
       const tool = tools.find(tool => tool.name === name)!;
       assert.equal(tool.annotations?.readOnlyHint, false);

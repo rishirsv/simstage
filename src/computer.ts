@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { keyboardTextLimit } from "./keyboard-schema.js";
 import { elementTargetSchema, screenshotModeSchema, type DeviceAction, type ElementTarget, type ScreenshotMode } from "./shared.js";
 
 const point = z.number().finite().nonnegative();
@@ -28,7 +29,7 @@ export const computerInputs = {
     .refine(value => value.clickCount === 1 || value.duration === undefined, "A double click cannot also be a long press."),
   simulator_drag: z.object({ ...actionOptions, from: coordinatePair, to: coordinatePair, duration: z.number().min(0.1).max(5).default(0.4) }),
   simulator_scroll: z.object({ ...actionOptions, target: computerTargetSchema.optional(), direction: z.enum(["up", "down", "left", "right"]), distance: z.number().min(0.1).max(1).default(0.6) }),
-  simulator_type_text: z.object({ ...actionOptions, target: computerTargetSchema.optional(), text: z.string().min(1).max(10000) }),
+  simulator_type_text: z.object({ ...actionOptions, target: computerTargetSchema.optional(), text: z.string().min(1).max(keyboardTextLimit) }),
   simulator_press_key: z.object({ ...actionOptions, key: z.enum(["Return", "Tab", "Backspace", "Home", "Lock", "VolumeUp", "VolumeDown"]) }),
 };
 export type ComputerToolName = keyof typeof computerInputs;

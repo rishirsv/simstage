@@ -50,7 +50,7 @@ const keys = ['identifier', 'label', 'value', 'placeholderValue', 'title', 'hitP
 const attributePattern = new RegExp(`, (${keys.join('|')}): (.*?)(?=, (?:${keys.join('|')}): |, (?:Selected|Disabled|Enabled|Focused|Keyboard Focused)(?:,|$)|$)`, 'g');
 
 const interactive = new Set(['Button', 'Cell', 'Link', 'TextField', 'SecureTextField', 'SearchField', 'TextView', 'Switch', 'Toggle', 'Slider', 'Stepper', 'SegmentedControl', 'Picker', 'PickerWheel', 'DatePicker', 'Tab', 'Icon', 'Key', 'MenuItem', 'MenuBarItem', 'CheckBox', 'RadioButton', 'PageIndicator', 'ToolbarButton', 'PopUpButton', 'ComboBox', 'ColorWell', 'Stepper', 'DisclosureTriangle', 'Incrementor']);
-const informational = new Set(['StaticText', 'Image', 'NavigationBar', 'Alert', 'Sheet', 'ActivityIndicator', 'ProgressIndicator', 'Map', 'WebView', 'Heading']);
+const informational = new Set(['StaticText', 'Image', 'NavigationBar', 'Alert', 'Sheet', 'ActivityIndicator', 'ProgressIndicator', 'Map', 'WebView', 'Heading', 'ScrollView']);
 const editable = new Set(['TextField', 'SecureTextField', 'SearchField', 'TextView']);
 
 function unquote(raw: string): string {
@@ -98,10 +98,11 @@ export function parseHierarchy(hierarchy: string): { bundleId?: string; appLabel
   return { bundleId, appLabel, nodes };
 }
 
-function onScreen(node: HierarchyNode, bounds: { width: number; height: number }): boolean {
-  const point = node.hitPoint ?? { x: node.frame.x + node.frame.width / 2, y: node.frame.y + node.frame.height / 2 };
-  return node.frame.width > 1 && node.frame.height > 1
-    && point.x >= 0 && point.y >= 0 && point.x < bounds.width && point.y < bounds.height;
+const clipsChildren = new Set(['Table', 'CollectionView', 'ScrollView', 'Cell']);
+
+function contains(frame: Rect, point: { x: number; y: number }) {
+  return point.x >= frame.x && point.y >= frame.y
+    && point.x < frame.x + frame.width && point.y < frame.y + frame.height;
 }
 
 function isScrollBar(node: HierarchyNode): boolean {
@@ -118,11 +119,19 @@ export function summarizeHierarchy(hierarchy: string, bounds: { width: number; h
   const { bundleId, appLabel, nodes } = parseHierarchy(hierarchy);
   const elements: ScreenElement[] = [];
   const seen = new Set<string>();
+  const viewport = { x: 0, y: 0, width: bounds.width, height: bounds.height };
+  // Xcode can give descendants of offscreen, reused cells a hit point
+  // inside a different, visible row. Keep the row even if it has no label.
+  const clips: HierarchyNode[] = [];
   // Labels of the enclosing kept controls, indexed by depth.
   const ancestors: { depth: number; label: string; identifier?: string }[] = [];
   for (const node of nodes) {
     while (ancestors.length && ancestors.at(-1)!.depth >= node.depth) ancestors.pop();
-    if (!onScreen(node, bounds) || isScrollBar(node)) continue;
+    while (clips.length && clips.at(-1)!.depth >= node.depth) clips.pop();
+    if (clipsChildren.has(node.role)) clips.push(node);
+    const point = node.hitPoint ?? { x: node.frame.x + node.frame.width / 2, y: node.frame.y + node.frame.height / 2 };
+    if (!(node.frame.width > 1 && node.frame.height > 1) || !contains(viewport, point)
+        || clips.some(clip => !contains(clip.frame, point)) || isScrollBar(node)) continue;
     const text = node.label ?? node.title;
     const control = interactive.has(node.role);
     const content = informational.has(node.role) && Boolean(text || (node.role === 'NavigationBar' && node.identifier));
@@ -133,7 +142,6 @@ export function summarizeHierarchy(hierarchy: string, bounds: { width: number; h
     // Value-bearing controls such as switches stay, since their state matters.
     if ((node.role === 'Button' || node.role === 'Cell') && text && ancestors.some(ancestor => ancestor.label === text && (!ancestor.identifier || !node.identifier || ancestor.identifier === node.identifier))) continue;
     if (control && !text && !node.identifier && !node.value && !node.placeholder && !editable.has(node.role)) continue;
-    const point = node.hitPoint ?? { x: node.frame.x + node.frame.width / 2, y: node.frame.y + node.frame.height / 2 };
     const key = [node.role, text, node.identifier, node.value, round(point.x), round(point.y)].join('|');
     if (seen.has(key)) continue;
     seen.add(key);

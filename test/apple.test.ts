@@ -8,7 +8,7 @@ import { AppleHub, SessionExpiredError, appleToolData, resolveSimulatorType, scr
 import { actionSchema } from '../src/shared.js';
 import { callHubTool } from '../src/mcp.js';
 import { SessionRegistry } from '../src/session-registry.js';
-import { SimulatorVideo, type VideoBatch } from '../src/video.js';
+import { GestureUnavailableError, SimulatorVideo, type VideoBatch } from '../src/video.js';
 
 const simulator = { udid: 'sim-1', name: 'iPhone', state: 'Shutdown', isAvailable: true };
 const simulatorList = JSON.stringify({ devices: { 'com.apple.CoreSimulator.SimRuntime.iOS-27-2': [simulator] } });
@@ -105,6 +105,11 @@ async function fixture(t: TestContext, idleTimeoutMs = 60_000, video?: Simulator
 }
 
 test('discovery parses current and legacy Apple JSON without duplicated simulated devices', () => {
+  const renamed = simulatorDevices({ devices: { 'com.apple.CoreSimulator.SimRuntime.iOS-27-3': [
+    { ...simulator, name: 'Phone', deviceTypeIdentifier: 'com.apple.CoreSimulator.SimDeviceType.iPad-mini-A17-Pro' },
+    { ...simulator, name: 'Watch tester', deviceTypeIdentifier: 'com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro' },
+  ] } });
+  assert.deepEqual(renamed.map(d => d.family), ['tablet', 'phone']);
   assert.deepEqual(simulatorDevices(simulatorList)[0], {
     id: 'sim-1', name: 'iPhone', kind: 'simulator', platform: 'iOS', runtime: 'iOS 27.2', state: 'Shutdown', available: true,
   });
@@ -238,8 +243,9 @@ test('external rotation refreshes logical coordinates while AX stays hidden', as
   const session = await f.hub.connect('sim-1');
   await f.hub.capture(session.id, { accessibilityEnabled: false });
   f.setScreen(png(2868, 1320));
-  await writeFile(f.screenshotPath, png(2868, 1320)); await writeFile(f.hierarchyPath, landscape);
+  await writeFile(f.screenshotPath, png(956, 440)); await writeFile(f.hierarchyPath, landscape);
   const capture = await f.hub.capture(session.id);
+  assert.equal(capture.screenshot?.width, 2868, 'keep the full-resolution simulator PNG after refreshing logical bounds');
   assert.deepEqual(capture.coordinateSpace, { width: 956, height: 440 });
   assert.equal(capture.hierarchy, undefined);
   assert.equal(capture.session.accessibilityEnabled, false);
@@ -334,6 +340,20 @@ test('idle sessions close and active queued work prevents premature expiry', asy
   await assert.rejects(f.hub.capture(session.id), /expired or disconnected/);
 });
 
+test('idle cleanup reports a failed native release even after the viewer leaves', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await fixture(t, 25);
+  await f.hub.connect('sim-1');
+  f.setToolHook(async name => name === 'DeviceInteractionEndSession'
+    ? { isError: true, content: [{ type: 'text', text: 'Xcode release failed.' }] } : undefined);
+  const reported = new Promise<string>(resolve => {
+    t.mock.method(console, 'error', (...args: unknown[]) => resolve(args.join(' ')));
+  });
+  t.mock.timers.tick(25);
+  assert.match(await reported, /iPhone.*Xcode release failed/);
+  assert.deepEqual((await f.hub.status()).sessions, []);
+});
+
 test('shutdown closes the bridge even if native EndSession fails', async (t) => {
   const f = await fixture(t);
   await f.hub.connect('sim-1');
@@ -407,7 +427,7 @@ test('actions target elements by ref or label and observe again once the screen 
   assert.equal(f.calls.at(-1)?.args.interactionCommand, 't 201 822 sender keyboard kbd \\u{77}\\u{69}\\u{66}\\u{69}');
 
   await f.hub.action(session.id, { type: 'launchApp', bundleId: 'com.apple.mobilesafari' }, { settle: false });
-  assert.equal(f.calls.at(-1)?.args.activationBundleId, 'com.apple.mobilesafari');
+  assert.deepEqual(f.commands.at(-1), ['simctl', 'launch', 'sim-1', 'com.apple.mobilesafari']);
 });
 
 test('snapshot ids remain stable across equivalent captures', async (t) => {
@@ -527,6 +547,25 @@ test('coordinate scroll starts at its requested point and clamps the endpoint', 
   assert.equal(f.calls.length, count);
 });
 
+test('simulator scrolling uses a paced path, keeps Xcode when unavailable and never duplicates uncertain input', async t => {
+  const video = new SimulatorVideo();
+  video.hasCapture = () => true;
+  video.waitForIdle = () => Promise.resolve(true);
+  const paths: unknown[] = [];
+  video.path = async (_id, _device, events) => { paths.push([events[0], events.at(-1)]); };
+  const f = await fixture(t, 60_000, video);
+  const session = await f.hub.connect('sim-1');
+  const scroll = () => f.hub.action(session.id, { type: 'scroll', direction: 'right', distance: .25, x: 220, y: 478 });
+  await scroll();
+  assert.deepEqual(paths, [[{ type: 'down', dt: 0, x: .5, y: .5 }, { type: 'up', dt: 64, x: .25, y: .5 }]]);
+  video.path = async () => { throw new Error('Uncertain delivery'); };
+  await assert.rejects(scroll(), /Uncertain delivery/);
+  assert.equal(f.calls.filter(c => c.args.interactionCommand).length, 0);
+  video.path = async () => { throw new GestureUnavailableError(); };
+  await scroll();
+  assert.deepEqual(f.calls.filter(c => c.args.interactionCommand).map(c => c.args.interactionCommand), ['t 220 478 f 110 478 0.5']);
+});
+
 test('typing rejects secure fields by ref, selector, coordinates and uncertain focus before input', async (t) => {
   const f = await fixture(t);
   const session = await f.hub.connect('sim-1');
@@ -540,6 +579,11 @@ test('typing rejects secure fields by ref, selector, coordinates and uncertain f
   assert.equal(f.calls.some(call => String(call.args.interactionCommand).includes('sample-input')), false);
   await f.hub.action(session.id, { type: 'type', text: 'Sample name', element: { label: 'Display name' } }, { settle: false });
   assert.match(String(f.calls.at(-1)?.args.interactionCommand), /^t 110 90 /);
+  await writeFile(f.hierarchyPath, portrait + "\n SecureTextField, {{10.0, -70.0}, {200.0, 40.0}}, label: 'Password', Keyboard Focused");
+  f.calls.length = 0;
+  await assert.rejects(f.hub.action(session.id, { type: 'type', text: 'secret' }), /secure fields/);
+  await assert.rejects(f.hub.keyboard(session.id, { type: 'text', text: 'secret' }), /secure fields/);
+  assert.equal(f.calls.some(c => c.args.interactionCommand), false);
 });
 
 test('coordinate typing keeps focus and text input in one serialized operation', async (t) => {
@@ -822,7 +866,7 @@ test('relay errors after device disconnect report session expiry to the viewer',
 test('live input reaches the simulator helper without Xcode or the serial device queue', async (t) => {
   const video = new SimulatorVideo();
   const inputs: unknown[] = [];
-  video.input = (sessionId, events) => { inputs.push([sessionId, events]); };
+  video.input = async (sessionId, events) => { inputs.push([sessionId, events]); };
   const f = await fixture(t, 60_000, video);
   const physical = await f.hub.connect('physical-1');
   await assert.rejects(f.hub.input(physical.id, [{ type: 'home', dt: 0 }]), /supports Apple simulators/);
@@ -845,9 +889,135 @@ test('live input reaches the simulator helper without Xcode or the serial device
   await observing;
 });
 
+test('keyboard input stops before dispatch when its viewer closes or cancels during a read', async t => {
+  const f = await fixture(t);
+  const session = await f.hub.connect('sim-1');
+  const stream = await f.hub.stream(session.id);
+  const input = { type: 'text', text: 'text for the previous field' } as const;
+  f.setToolHook(async () => {
+    f.setToolHook(undefined);
+    await f.hub.streamStop(session.id, stream.streamId!);
+  });
+  await assert.rejects(f.hub.keyboard(session.id, input, stream.streamId), /viewer stopped/);
+  const pending = new AbortController();
+  f.setToolHook(async () => {
+    f.setToolHook(undefined);
+    pending.abort();
+  });
+  await assert.rejects(f.hub.keyboard(session.id, input, undefined, pending.signal), { name: 'AbortError' });
+  assert.equal(f.calls.some(c => c.args.interactionCommand), false);
+});
+
+test('viewer input invalidates a queued action during fresh target resolution even when the tree stayed the same', async t => {
+  const video = new SimulatorVideo();
+  video.input = async () => {};
+  const f = await fixture(t, 60_000, video);
+  await writeFile(f.hierarchyPath, settingsHierarchy);
+  const session = await f.hub.connect('sim-1');
+  f.setToolHook(async () => {
+    f.setToolHook(undefined);
+    await f.hub.input(session.id, [{ type: 'home', dt: 0 }]);
+  });
+  await assert.rejects(f.hub.action(session.id, { type: 'tap', element: { label: 'General' } }, { settle: false }), /interrupted/);
+  assert.equal(f.calls.some(c => c.args.interactionCommand), false);
+  assert.ok((await f.hub.capture(session.id)).snapshot);
+});
+
+test('scripted paths validate both contacts and deliver paired points against the current bounds', async t => {
+  const video = new SimulatorVideo();
+  const paths: unknown[] = [];
+  video.path = async (_session, _device, events) => { paths.push(events); };
+  const f = await fixture(t, 60_000, video);
+  const session = await f.hub.connect('sim-1');
+  const start = { x: 110, y: 239, dt: 0, second: { x: 330, y: 717 } };
+  const end = { x: 220, y: 478, dt: 100, second: { x: 110, y: 239 } };
+  const play = (points: (typeof start | { x: number; y: number; dt: number })[]) =>
+    f.hub.action(session.id, { type: 'path', points }, { settle: false });
+  await assert.rejects(play([start, { ...end, second: { x: 440, y: 100 } }]), /outside/);
+  await assert.rejects(play([start, { x: 110, y: 100, dt: 1 }]), /contacts/);
+  await assert.rejects(play([start, ...Array(6).fill({ ...end, dt: 1000 })]), /five seconds/);
+  await play([start, end]);
+  assert.deepEqual(paths, [[
+    { type: 'down', x: .25, y: .25, dt: 0, second: { x: .75, y: .75 } },
+    { type: 'up', x: .5, y: .5, dt: 100, second: { x: .25, y: .25 } },
+  ]]);
+});
+
 const inUse = (key: string) => ({ isError: true, content: [{ type: 'text', text: JSON.stringify({ data: `The target device is already in use by a different session with key '${key}'. If that session is no longer needed, stop it first and retry.`, type: 'error' }) }] });
 /** Above macOS's process ID limit, so never a live process. */
 const crashedPid = 999_999;
+
+async function presentationFixture(t: TestContext) {
+  const f = await fixture(t);
+  const id = crypto.randomUUID();
+  const guest = { slow: false, failWrite: false, beforeRead: async () => {} };
+  f.setCommandHook(async args => {
+    if (args[0] !== 'simctl') return;
+    if (args[1] === 'list') return JSON.stringify({ devices: { 'com.apple.CoreSimulator.SimRuntime.iOS-27-2': [{ ...simulator, udid: id }] } });
+    if (args.includes('-g')) {
+      await guest.beforeRead();
+      return `com.apple.UIKit.SimulatorSlowMotionAnimationState ${Number(guest.slow)}`;
+    }
+    if (args.includes('-s')) {
+      if (guest.failWrite) throw new Error('Guest unavailable.');
+      guest.slow = args[6] === '1';
+    }
+  });
+  const session = await f.hub.connect(id);
+  return { f, guest, session, id };
+}
+
+test('temporary controls require a single holder and restore before handing off a shared simulator', async t => {
+  const { f, guest, session, id } = await presentationFixture(t);
+  const other = new AppleHub({ boundary: f.boundary, registry: new SessionRegistry(join(f.directory, 'registry')) });
+  t.after(() => other.close());
+  const slow = { type: 'set', control: 'slow', enabled: true } as const;
+  await f.hub.utilities(session.id, slow);
+  assert.equal(guest.slow, true);
+  f.setToolHook(async name => name === 'DeviceInteractionStartSession' ? inUse('secret-key') : undefined);
+  const joined = await other.connect(id, { share: true });
+  await assert.rejects(other.utilities(joined.id, { ...slow, enabled: false }), /exclusive access/);
+  assert.equal(guest.slow, true);
+  await f.hub.disconnect(session.id);
+  assert.equal(guest.slow, false);
+  await other.utilities(joined.id, slow);
+  assert.equal(guest.slow, true);
+  await other.utilities(joined.id, { type: 'restore' });
+  assert.equal(guest.slow, false);
+  await other.disconnect(joined.id);
+});
+
+test('disconnect during a pending control read prevents the late write', async t => {
+  const { f, guest, session } = await presentationFixture(t);
+  let start!: () => void, finish!: () => void;
+  const reading = new Promise<void>(resolve => { start = resolve; });
+  const hold = new Promise<void>(resolve => { finish = resolve; });
+  guest.beforeRead = async () => { start(); await hold; };
+  const change = f.hub.utilities(session.id, { type: 'set', control: 'slow', enabled: true });
+  await reading;
+  const closing = f.hub.disconnect(session.id);
+  finish();
+  await assert.rejects(change, SessionExpiredError);
+  await closing;
+  assert.equal(f.commands.some(args => args.includes('-s')), false);
+});
+
+test('concurrent disconnects report both a failed restore and a failed native release', async t => {
+  const { f, guest, session } = await presentationFixture(t);
+  await f.hub.utilities(session.id, { type: 'set', control: 'slow', enabled: true });
+  guest.failWrite = true;
+  f.setToolHook(async name => name === 'DeviceInteractionEndSession'
+    ? { isError: true, content: [{ type: 'text', text: 'Xcode did not release the device.' }] } : undefined);
+  const disconnect = () => callHubTool(f.hub, 'device_disconnect', { sessionId: session.id });
+  for (const result of await Promise.all([disconnect(), disconnect()])) {
+    assert.equal(result._meta?.errorCode, 'SESSION_EXPIRED');
+    const message = result.content[0];
+    assert.equal(message.type, 'text');
+    assert.match(message.text, /Could not restore Slow animations.*Xcode did not release the device/);
+  }
+  assert.equal(f.calls.filter(call => call.name === 'DeviceInteractionEndSession').length, 1);
+  assert.deepEqual((await f.hub.status()).sessions, []);
+});
 
 test('busy devices require explicit sharing and remain running for the other server', async (t) => {
   const f = await fixture(t);
@@ -902,6 +1072,31 @@ test('a session Xcode ended elsewhere expires, and the next connect starts fresh
   assert.equal(fresh.origin, 'new');
 });
 
+test('a disconnected Xcode channel retires the broken session without replaying an uncertain command', async t => {
+  const f = await fixture(t);
+  const session = await f.hub.connect('sim-1');
+  f.setToolHook(async name => name === 'DeviceInteractionSynthesize'
+    ? { isError: true, content: [{ type: 'text', text: 'Channel disconnected' }] } : undefined);
+  await assert.rejects(f.hub.action(session.id, { type: 'tap', x: 30, y: 30 }, { settle: false }), SessionExpiredError);
+  assert.deepEqual((await f.hub.status()).sessions, []);
+  f.setToolHook(undefined);
+  assert.notEqual((await f.hub.connect('sim-1')).id, session.id);
+  assert.equal(f.calls.filter(c => c.args.interactionCommand).length, 1);
+});
+
+test('a new gesture stops remaining appearance mutations between simulator commands', async t => {
+  const video = new SimulatorVideo();
+  video.input = async () => {};
+  const f = await fixture(t, 60_000, video);
+  const session = await f.hub.connect('sim-1');
+  f.setCommandHook(async args => {
+    if (args[1] === 'ui') await f.hub.input(session.id, [{ type: 'home', dt: 0 }]);
+    return undefined;
+  });
+  await assert.rejects(f.hub.settings(session.id, { appearance: 'dark', increasedContrast: true, reduceMotion: true }), /Viewer input interrupted/);
+  assert.deepEqual(f.commands.filter(args => args[1] === 'ui' || args.includes('settings')), [['simctl', 'ui', 'sim-1', 'appearance', 'dark']]);
+});
+
 test('servers sharing native bookkeeping keep independent viewer selections', async (t) => {
   const f = await fixture(t);
   f.setToolHook(async (name, args) => name === 'DeviceInteractionStartSession' ? { structuredContent: { interactionSessionKey: `key-${args.deviceIdentifier}` } } : undefined);
@@ -930,6 +1125,10 @@ test('simulator deletion drains queued input before native release and refuses s
   const f = await fixture(t);
   await f.registry.markCreated('sim-1');
   const session = await f.hub.connect('sim-1');
+  const blocked = await callHubTool(f.hub, 'simulator_delete', { deviceId: 'sim-1', requireDisconnected: true });
+  assert.equal(blocked._meta?.errorCode, 'DEVICE_BUSY');
+  assert.equal((await f.hub.status()).sessions[0]?.id, session.id);
+  assert.equal(f.commands.some(args => args[1] === 'shutdown' || args[1] === 'delete'), false);
   let entered!: () => void, finish!: () => void;
   const started = new Promise<void>(resolve => { entered = resolve; });
   const gate = new Promise<void>(resolve => { finish = resolve; });
@@ -1116,6 +1315,28 @@ test('native bridge settling replaces screenshot polling, including continuously
   }
 });
 
+test('motion during a read and stale app identity invalidate only the observation', async t => {
+  const video = new SimulatorVideo();
+  const f = await fixture(t, 60_000, video);
+  const session = await f.hub.connect('sim-1');
+  let reads = 0;
+  video.waitForIdle = () => Promise.resolve(reads > 0);
+  video.watchFrames = () => () => reads === 2;
+  f.setToolHook(async name => {
+    if (name === 'DeviceInteractionSynthesize') {
+      ++reads;
+      const app = reads === 1 ? 'dev.example' : 'com.apple.Preferences';
+      await writeFile(f.hierarchyPath, 'Application bundle identifier: ' + app + '\n' + portrait + "\n  Button, {{10, 20}, {80, 40}}, label: 'Screen " + reads + "', hitPoint: {50, 40}");
+    }
+    return undefined;
+  });
+  const capture = await f.hub.action(session.id, { type: 'openSettings' });
+  assert.equal(capture.settled, true);
+  assert.equal(capture.bundleId, 'com.apple.Preferences');
+  assert.equal(capture.elements?.[0]?.label, 'Screen 3');
+  assert.equal(f.commands.filter(c => c[1] === 'launch').length, 1);
+});
+
 
 test('connecting while the initial observation is pending shares its single result', async (t) => {
   const f = await fixture(t);
@@ -1179,7 +1400,7 @@ test('acknowledged simulator taps skip only the discarded observation and preser
   for (const action of [{ type: 'type', text: 'Hi' }, { type: 'launchApp', bundleId: 'dev.example' }] as const) {
     const start = f.calls.length;
     await f.hub.action(session.id, action);
-    assert.equal(f.calls.length - start, action.type === 'type' ? 3 : 2, 'typing checks secure fields before bridge input; both inputs retain their resulting observations');
+    assert.equal(f.calls.length - start, action.type === 'type' ? 3 : 1, 'typing checks secure fields before bridge input and launch needs just the final observation');
   }
   video.tap = () => Promise.reject(new Error('Delivery failed'));
   const failed = f.calls.length;
@@ -1191,7 +1412,7 @@ test('background refresh reuses only a fresh quiet action observation and keeps 
   const video = new SimulatorVideo();
   let quiet = true;
   video.waitForIdle = () => Promise.resolve(quiet);
-  video.input = () => {};
+  video.input = async () => {};
   const f = await fixture(t, 60_000, video);
   const session = await f.hub.connect('sim-1');
   let now = 100;
@@ -1245,14 +1466,15 @@ test('damage-only observers settle actions without video and release with the se
     start: async () => { attached++; },
     restart: async () => { attached++; },
     waitForIdle: () => { waits++; return Promise.resolve(false); },
-    closeSession: () => { stopped++; },
-    close: () => {},
+    closeSession: async () => { stopped++; },
+    close: async () => {},
   });
   const session = await f.hub.connect('sim-1');
   const result = await f.hub.action(session.id, { type: 'tap', x: 10, y: 20 });
   assert.equal(attached, 1);
   assert.equal(waits, 1);
   assert.ok(result.snapshot, 'a timed out animation still gets a final fresh snapshot');
+  assert.equal(result.settled, false);
   assert.equal(f.commands.some(args => args.includes('screenshot')), false);
   await f.hub.disconnect(session.id);
   assert.equal(stopped, 1);
@@ -1302,7 +1524,7 @@ for (const failure of ['helper exited', 'observer error', 'settling timeout']) t
   Reflect.set(f.hub, 'observer', {
     start: async () => {}, restart: async () => {},
     waitForIdle: () => Promise.reject(new Error(failure)),
-    closeSession: () => {}, close: () => {},
+    closeSession: async () => {}, close: async () => {},
   });
   const session = await f.hub.connect('sim-1');
   const before = f.calls.length;

@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-const requiredTools = ["open_sim_stage", "sim_stage_preferences", "sim_stage_status", "device_connect", "device_capture", "device_action", "device_settings", "device_disconnect", "device_stream", "device_stream_read", "device_stream_stop", "device_input", "simulator_get_state", "simulator_click", "simulator_create", "simulator_claim", "simulator_delete"];
+const requiredTools = [
+  "open_sim_stage", "sim_stage_preferences", "sim_stage_status",
+  "device_connect", "device_capture", "device_action", "device_settings", "device_disconnect",
+  "device_frame", "device_stream", "device_stream_read", "device_stream_resize", "device_stream_stop",
+  "device_input", "device_keyboard", "simulator_utilities",
+  "simulator_get_state", "simulator_click", "simulator_create", "simulator_claim", "simulator_delete",
+];
 
 /** Exercise the delivered artifact from an unrelated directory, through stdio. */
 export async function smokeArtifact({ name, version, command, args, cwd, additionalTools = [] }) {
@@ -30,6 +36,7 @@ export async function smokeArtifact({ name, version, command, args, cwd, additio
     }
     for (const required of [...requiredTools, ...additionalTools]) assert.ok(tools.some(tool => tool.name === required), `Missing required tool ${required}`);
     assert.equal(tools.find(tool => tool.name === "device_connect").inputSchema.properties.share.type, "boolean", "Packaged connections must support explicit sharing");
+    assert.equal(tools.find(tool => tool.name === "device_capture").inputSchema.properties.updateAccessibilityPreference?.type, "boolean", "Saving a PNG must preserve the viewer's Elements setting");
     const opener = tools.find(tool => tool.name === "open_sim_stage");
     const settings = tools.find(tool => tool.name === "sim_stage_preferences");
     assert.deepEqual(opener.icons, serverInfo.icons, "Sidebar entrypoint must carry the bundled phone icons");
@@ -41,6 +48,7 @@ export async function smokeArtifact({ name, version, command, args, cwd, additio
     const resource = await client.readResource({ uri: "ui://sim-stage/viewer" });
     const viewer = resource.contents.find(content => content.uri === "ui://sim-stage/viewer");
     assert.equal(viewer.mimeType, "text/html;profile=mcp-app");
+    assert.deepEqual(viewer._meta?.ui?.permissions, { clipboardWrite: {} });
     assert.deepEqual(viewer._meta?.ui?.csp, { connectDomains: [], resourceDomains: [], frameDomains: [] });
     assert.match(viewer.text, /<main id="root"><\/main>/);
     const script = viewer.text.match(/<script type="module">([\s\S]+?)<\/script>/)?.[1];

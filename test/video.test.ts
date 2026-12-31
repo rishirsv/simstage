@@ -512,8 +512,91 @@ test("a relay joining a running encoder requests a keyframe instead of waiting f
   assert.equal(f.children.length, 1);
 });
 
+function inputHelper(onCommand: string, setup = "") {
+  return `
+    const report = event => process.stderr.write(JSON.stringify(event) + "\\n");
+    const complete = (requestId, success = true) => report({ event: "input-complete", requestId, success });
+    report({ event: "input", available: true });
+    ${setup}
+    require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+      const [op, id] = line.split(" ");
+      ${onCommand}
+    });
+    ${singleFrame}
+  `;
+}
+
+test("a size change keeps the pending relay read, live contact and sequence on one helper", async t => {
+  const f = fixture(t, inputHelper(`
+    if (op === "ack") complete(Number(id));
+    if (line === "resize 1024") {
+      const frame = Buffer.from(${JSON.stringify([...packet(accessUnit)])});
+      frame.writeBigUInt64BE(2n, 4);
+      process.stdout.write(frame);
+    }
+  `));
+  const id = (await f.video.stream("session", "phone")).streamId!;
+  const first = await f.video.read("session", id);
+  const point = { x: .3, y: .5, dt: 0 };
+  const down = f.video.input("session", [{ type: "down", ...point }], id, 1);
+  const next = f.video.read("session", id);
+  assert.equal(f.video.resize("session", id, 1024), true);
+  await deadline(down);
+  const batch = await next;
+  assert.equal(batch.sequence, first.sequence + 1);
+  assert.deepEqual(batch.frames.map(frame => frame.id), [2]);
+  assert.equal(f.video.hasLiveGesture("session"), true);
+  const up = { type: "up", ...point } as const;
+  assert.throws(() => f.video.input("session", [up], id, 1), /outdated/);
+  await deadline(f.video.input("session", [up], id, 2));
+  assert.equal(f.video.hasLiveGesture("session"), false);
+  assert.equal(f.children.length, 1);
+  const exited = deadline(once(f.children[0]!, "exit"));
+  f.video.stop("session", id);
+  await exited;
+  assert.throws(() => f.video.resize("session", id, 640), /unavailable/);
+});
+
+test("a shared encoder stays at its size and a resize collision keeps both streams alive", async t => {
+  const f = fixture(t);
+  const issue = (edge: number) => f.video.stream("session", "phone", "h264", edge);
+  const direct = await issue(640);
+  const view = await viewer(t, direct.url);
+  await view.firstFrame;
+  const original = (await issue(640)).streamId!;
+  assert.equal(f.video.resize("session", direct.streamId!, 1024), true, "an unused ticket is not a viewer");
+  const shared = (await issue(1024)).streamId!;
+  await f.video.read("session", shared);
+  assert.equal(f.children.length, 1);
+  assert.equal(f.video.resize("session", direct.streamId!, 320), false);
+  assert.equal(f.video.resize("session", shared, 320), false);
+  await f.video.read("session", original);
+  assert.equal(f.children.length, 2);
+  assert.equal(f.video.resize("session", original, 1024), true);
+  assert.ok((await f.video.read("session", original)).frames.length);
+  const exited = deadline(once(f.children[1]!, "exit"));
+  f.video.stop("session", original);
+  await exited;
+  await deadline(once(view.socket, "message"));
+  f.video.stop("session", shared);
+  assert.equal(f.video.resize("session", direct.streamId!, 320), true);
+  await deadline(once(view.socket, "message"));
+});
+
+test("resizing requires a live stream in the named session, a valid size and an open command pipe", async t => {
+  const f = fixture(t);
+  const id = (await f.video.stream("session", "phone")).streamId!;
+  assert.throws(() => f.video.resize("session", id, 640), /unavailable/);
+  await f.video.read("session", id);
+  assert.throws(() => f.video.resize("other", id, 640), /unavailable/);
+  assert.throws(() => f.video.resize("session", id.slice(1), 640), /unavailable/);
+  for (const edge of [319, 8193, 640.5, NaN]) assert.throws(() => f.video.resize("session", id, edge), RangeError);
+  f.children[0]!.stdin.end();
+  assert.throws(() => f.video.resize("session", id, 640), /unavailable/);
+});
+
 test("live input is paced into the running helper and reports unavailable input", async t => {
-  const f = fixture(t, `process.stderr.write(JSON.stringify({ event: "input", available: true }) + "\\n"); ${singleFrame}`);
+  const f = fixture(t, inputHelper('if (op === "ack") complete(Number(id));'));
   assert.throws(() => f.video.input("session-one", [{ type: "home", dt: 0 }]), /needs running simulator video/);
   const stream = await f.video.stream("session-one", "simulator-one");
   await f.video.read("session-one", stream.streamId!);
@@ -521,10 +604,10 @@ test("live input is paced into the running helper and reports unavailable input"
   const stdin = f.children[0]!.stdin;
   const write = stdin.write.bind(stdin) as (chunk: string) => boolean;
   stdin.write = ((chunk: string) => { writes.push(chunk); return write(chunk); }) as typeof stdin.write;
-  f.video.input("session-one", [{ type: "down", x: 0.25, y: 0.5, dt: 0 }, { type: "move", x: 0.3, y: 0.55, dt: 10 }, { type: "up", x: 0.3, y: 0.55, dt: 10 }, { type: "home", dt: 0 }]);
+  const delivered = f.video.input("session-one", [{ type: "down", x: 0.25, y: 0.5, dt: 0 }, { type: "move", x: 0.3, y: 0.55, dt: 10 }, { type: "up", x: 0.3, y: 0.55, dt: 10 }, { type: "home", dt: 0 }], stream.streamId, 1);
   assert.deepEqual(writes, ["t d 0.25000 0.50000\n"], "the first event is sent immediately");
-  await new Promise(resolve => setTimeout(resolve, 60));
-  assert.deepEqual(writes.join("").split("\n").filter(Boolean), ["t d 0.25000 0.50000", "t m 0.30000 0.55000", "t u 0.30000 0.55000", "home"]);
+  await deadline(delivered);
+  assert.deepEqual(writes.join("").split("\n").filter(Boolean), ["t d 0.25000 0.50000", "t m 0.30000 0.55000", "t u 0.30000 0.55000", "home", "ack 1"]);
   assert.ok(f.touched.includes("session-one"), "input keeps the session alive");
 
   const unavailable = fixture(t, `process.stderr.write(JSON.stringify({ event: "input", available: false, message: "SimulatorKit is missing." }) + "\\n"); ${singleFrame}`);
@@ -535,6 +618,124 @@ test("live input is paced into the running helper and reports unavailable input"
     try { assert.throws(() => unavailable.video.input("session-two", [{ type: "home", dt: 0 }]), /Live input is unavailable: SimulatorKit is missing/); break; }
     catch (error) { if (performance.now() > end) throw error; await new Promise(resolve => setTimeout(resolve, 10)); }
   }
+});
+
+test("the owning viewer can preempt a blocked contact and fence out late touches", async t => {
+  const f = fixture(t, inputHelper('if (op === "reset") complete(Number(id));'));
+  const first = await f.video.stream("session", "phone");
+  const second = await f.video.stream("session", "phone");
+  await Promise.all([first, second].map(stream => f.video.read("session", stream.streamId!)));
+  const down = { type: "down", x: .25, y: .5, dt: 0 } as const;
+  const cancel = { ...down, type: "cancel" } as const;
+  const interrupted = assert.rejects(f.video.input("session", [down], first.streamId, 1), /interrupted/);
+  await f.video.input("session", [cancel], second.streamId, 1);
+  assert.equal(f.video.hasLiveGesture("session"), true);
+  await f.video.input("session", [cancel], first.streamId, 3);
+  await interrupted;
+  assert.equal(f.video.hasLiveGesture("session"), false);
+  assert.throws(() => f.video.input("session", [down], first.streamId, 2), /outdated/);
+  f.video.stop("session", first.streamId!);
+  assert.throws(() => f.video.input("session", [down], first.streamId, 4), /running simulator video/);
+});
+
+test("a viewer takes control of a scripted gesture only after its contact lifts", async t => {
+  const f = fixture(t, inputHelper(`
+    if (op === "tap" || (op === "t" && id === "d")) {
+      if (touching) process.exit(1);
+      touching = true;
+    }
+    if (op === "reset") {
+      if (!touching) process.exit(1);
+      touching = false;
+      complete(Number(id));
+    }
+    if (op === "ack") complete(Number(id));
+  `, "let touching = false;"));
+  const stream = await f.video.stream("session", "phone");
+  await f.video.read("session", stream.streamId!);
+  await f.video.input("session", [{ type: "home", dt: 0 }], stream.streamId, 1);
+  const down = { type: "down", x: .25, y: .5, dt: 0 } as const;
+  let sequence = 1;
+  for (const start of [
+    () => f.video.path("session", "phone", [down, { ...down, type: "up", dt: 500 }]),
+    () => f.video.tap("session", .4, .3, 1, 5)!,
+  ]) {
+    const interrupted = assert.rejects(start(), /interrupted/);
+    assert.equal(f.video.hasLiveGesture("session"), false);
+    const takingControl = f.video.input("session", [down], stream.streamId, ++sequence);
+    assert.equal(f.video.hasLiveGesture("session"), true, "the viewer has priority during the handoff");
+    await Promise.all([takingControl, interrupted]);
+    assert.equal(f.video.hasLiveGesture("session"), true);
+    await f.video.input("session", [{ ...down, type: "cancel" }], stream.streamId, ++sequence);
+    assert.equal(f.video.hasLiveGesture("session"), false);
+  }
+});
+
+test("a late failure of interrupted input does not invalidate its confirmed reset", async t => {
+  const f = fixture(t, inputHelper(`
+    if (op === "ack") report({ event: "input-error", message: "Rejected before release" });
+    if (op === "reset") complete(Number(id));
+    if (op === "key") complete(Number(id));
+  `));
+  const stream = await f.video.stream("session", "phone");
+  await f.video.read("session", stream.streamId!);
+  const point = { x: .45, y: .6, dt: 0 };
+  const interrupted = assert.rejects(f.video.input("session", [{ ...point, type: "down" }], stream.streamId, 1), /interrupted/);
+  await f.video.input("session", [{ ...point, type: "cancel" }], stream.streamId, 2);
+  await interrupted;
+  await deadline(f.video.key("session", 40, 0)!);
+});
+
+test("an observation tolerates a single emitted frame but detects motion or teardown", async t => {
+  const f = fixture(t, inputHelper(`
+    if (op === "ack") {
+      process.stdout.write(Buffer.from(${JSON.stringify([...packet(accessUnit)])}));
+      complete(Number(id));
+    }
+  `));
+  assert.equal(f.video.watchFrames("session"), undefined);
+  const stream = await f.video.stream("session", "phone");
+  const nextFrame = async () => {
+    while (!(await f.video.read("session", stream.streamId!)).frames.length) {}
+  };
+  await deadline(nextFrame());
+  const changed = f.video.watchFrames("session")!;
+  for (const sequence of [1, 2]) {
+    await deadline(Promise.all([nextFrame(), f.video.input("session", [{ type: "home", dt: 0 }], stream.streamId, sequence)]));
+    assert.equal(changed(), sequence === 2);
+  }
+  const beforeClose = f.video.watchFrames("session")!;
+  f.video.stop("session", stream.streamId!);
+  assert.equal(beforeClose(), true);
+});
+
+test("a rejected release surfaces the native error and does not block the next key", async t => {
+  const f = fixture(t, inputHelper(`
+    if (op === "ack") {
+      report({ event: "input-error", message: "Could not lift contact" });
+      complete(Number(id), false);
+    }
+    if (op === "key") complete(Number(id));
+  `));
+  const stream = await f.video.stream("session", "phone");
+  await f.video.read("session", stream.streamId!);
+  const point = { x: .5, y: .5, dt: 0 };
+  await assert.rejects(f.video.input("session", [{ ...point, type: "down" }, { ...point, type: "up" }], stream.streamId), /lift contact/);
+  assert.equal(f.video.hasLiveGesture("session"), false);
+  await deadline(f.video.key("session", 40, 0)!);
+  f.children[0]!.stdin.end();
+  await assert.rejects(f.video.input("session", [{ type: "home", dt: 0 }], stream.streamId), /connection closed/);
+});
+
+test("a headless paired path starts on a fresh frame and releases its temporary channel", async t => {
+  const f = fixture(t, inputHelper(`
+    if (op === "t" && line.split(" ").length !== 6) process.exit(1);
+    if (op === "ack") complete(Number(id));
+  `));
+  const point = { x: .2, y: .25, second: { x: .8, y: .75 } };
+  await deadline(f.video.path("session", "phone", [{ ...point, type: "down", dt: 0 }, { ...point, type: "up", dt: 40 }]));
+  assert.deepEqual(f.devices, ["phone"]);
+  assert.equal(f.video.hasCapture("session"), false);
 });
 
 test("input pacing keeps event spacing while bounding the delay of a late batch", () => {
@@ -556,11 +757,15 @@ test("input pacing keeps event spacing while bounding the delay of a late batch"
     assert.equal(lines.length, 3);
     drainAt(1072);
     assert.deepEqual(lines.slice(3), ["t u 0.50000 0.30000"]);
+    // The late lift must not delay the next press by the accumulated lag.
+    now = 1200;
+    pacer.push([{ type: "down", x: .5, y: .25, dt: 152 }]);
+    assert.deepEqual(lines.slice(4), ["t d 0.50000 0.25000"]);
     // A batch spanning far longer than the lag bound compresses into it.
     now = 5000;
     pacer.push(Array.from({ length: 10 }, (_, index) => ({ type: "move" as const, x: index / 10, y: 0.5, dt: 100 })));
     drainAt(5050);
-    assert.equal(lines.length, 14);
+    assert.equal(lines.length, 15);
     assert.equal(timers.length, 0);
     pacer.close();
   } finally { globalThis.setTimeout = originalSetTimeout; }

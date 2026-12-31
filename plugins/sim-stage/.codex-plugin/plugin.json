@@ -19,7 +19,7 @@
   "interface": {
     "displayName": "Sim Stage",
     "shortDescription": "Inspect and control simulators",
-    "longDescription": "Bring your Apple simulator into the conversation. See the screen live, inspect accessibility elements, and tap, swipe or type using observed targets. Humans can drive the viewer while agents read the resulting screen. Compare light and dark appearance, Dynamic Type, motion, transparency and contrast settings. Create a fresh simulator or clone a shut-down one for a repeatable test setup.\n\nRuns locally on an Apple Silicon Mac with Bun 1.4.2 or later and Xcode 27 with its MCP bridge enabled. Requires a desktop host with local MCP support. Physical-device interaction depends on Apple pairing and eligibility checks and remains unverified in this release’s reviewer evidence. Live video is simulator-only. Device settings persist, and actions can change app data or submit information. Screenshots and element text returned to the assistant may include what is visible in the selected app.\n\nBased on the Apple simulator plugin developed by Max Weinbach. Independent of Apple and OpenAI.",
+    "longDescription": "Drive a local Apple simulator beside your chat. Click, type, scroll or try two-finger gestures. Inspect accessibility elements and let the agent act on the current screen. Create a fresh simulator, switch devices, open a test URL or install an iOS simulator build. Compare appearance settings, replay labeled taps and save screenshots or silent recordings with a supporting host.\n\nRequires an Apple Silicon Mac, Bun 1.4.2 or later, Xcode 27 with its MCP bridge enabled, an installed runtime and a desktop host with local MCP Apps support. Live video is simulator-only. Physical-device interaction requires Apple pairing and eligibility and remains unverified. Clipboard access and downloads depend on host permissions.\n\nUse development apps and sample data. Device actions can change data and settings. The host processes file transfers and clipboard actions. Screenshots and element text can reach the assistant.\n\nBased on the Apple simulator plugin developed by Max Weinbach. Independent of Apple and OpenAI.",
     "developerName": "Rishi Sharma",
     "category": "Developer Tools",
     "capabilities": [
@@ -78,7 +78,7 @@
               "description": "Setup: connect to the dedicated Sim Stage review simulator with Settings open. Use the live viewer in the supported desktop host. Finish only after the user requests disconnection.",
               "prompt": "Show the connected simulator live in Sim Stage, then disconnect it when I am finished.",
               "tools_triggered": "open_sim_stage, device_disconnect",
-              "expected_behavior": "Open the actual viewer. Its app-only device_stream and device_stream_read calls display live native video using a supported codec; video bytes stay outside model-visible tool content. After the user asks to finish, device_disconnect releases this server session and its stream. Other shared viewers retain their own sessions. Selections in another chat must not switch this viewer. A busy device requires explicit share: true before control is shared."
+              "expected_behavior": "Open the viewer and confirm a current device frame. On supported hosts the embedded viewer receives live video through app-only device_stream and device_stream_read. If live video is unavailable, identify screenshot mode. Pausing blocks input from the frozen viewer until a fresh frame arrives. After the user asks to finish, device_disconnect releases this server session and stream. Other shared sessions retain control. Another server's device selection must not switch this viewer."
             }
           ],
           "negative": [
@@ -104,7 +104,7 @@
       },
       "publication": {
         "countries": [],
-        "release_notes": "Keeps viewer selection local to each chat or preview, makes shared device control explicit, adds verified worktree preview launch/reuse with automatic ports, and restricts simulator cleanup to its owner with explicit abandoned-device recovery."
+        "release_notes": "Adds a compact viewer with device switching, zoom, direct typing, scrolling and two-finger gestures. Pausing freezes the view and blocks its input. New tools cover app and file imports, comparison and restore, replayable taps, PNG downloads and silent video recording."
       }
     }
   }

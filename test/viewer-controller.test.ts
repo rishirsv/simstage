@@ -30,6 +30,8 @@ test("viewer opening never joins another server; sharing is explicit and manual 
   const [root, screen, canvas, frame, gesture] = Array.from({ length: 5 }, () => new ViewerNode());
   const calls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
   let ownSession = false;
+  const disposable = { ...current.device, id: "booting", name: "Temporary iPhone", createdByHub: true, ownedByInstance: true };
+  let devices = [current.device, disposable];
   const replacements = {
     window, document,
     matchMedia: () => ({ matches: false }),
@@ -39,10 +41,14 @@ test("viewer opening never joins another server; sharing is explicit and manual 
       const input = JSON.parse(init.body as string) as { name: string; arguments: Record<string, unknown> };
       calls.push(input);
       let result: unknown;
-      if (input.name === "sim_stage_status") result = { content: [], structuredContent: { devices: [current.device], sessions: ownSession ? [current] : [], warnings: [], elsewhere: [{ deviceId: current.device.id, deviceName: current.device.name, holders: 1 }], focus: { deviceId: current.device.id, deviceName: current.device.name, at: "2000-01-01T00:00:00.000Z" } } };
+      if (input.name === "sim_stage_status") result = { content: [], structuredContent: { devices, sessions: ownSession ? [current] : [], warnings: [], elsewhere: [{ deviceId: current.device.id, deviceName: current.device.name, holders: 1 }], focus: { deviceId: current.device.id, deviceName: current.device.name, at: "2000-01-01T00:00:00.000Z" } } };
       else if (input.name === "device_connect") {
+        if (input.arguments.deviceId === "booting") return new Promise((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(init.signal?.reason)));
         if (!input.arguments.share) result = { isError: true, content: [{ type: "text", text: "Device in use" }], _meta: { errorCode: "DEVICE_BUSY", deviceId: current.device.id, choices: ["share-control"] } };
         else { ownSession = true; result = { ...captured("shared"), structuredContent: { ...current, origin: "sim-stage", observation: captured("").structuredContent } }; }
+      } else if (input.name === "simulator_delete") {
+        devices = devices.filter(device => device.id !== input.arguments.deviceId);
+        result = { content: [], structuredContent: { deleted: true, deviceId: input.arguments.deviceId } };
       } else if (input.name === "device_disconnect") result = { content: [], structuredContent: { disconnected: true } };
       else if (input.name === "device_capture") result = captured("capture");
       else result = { content: [] };
@@ -65,10 +71,25 @@ test("viewer opening never joins another server; sharing is explicit and manual 
     await viewer.connectDevice(current.device.id, true);
     assert.equal(viewer.getSnapshot().session?.id, current.id);
     assert.equal(viewer.getSnapshot().busyDevice, undefined);
+    const switching = viewer.connectDevice("booting");
+    assert.equal(viewer.getSnapshot().inputReady, false);
+    viewer.cancelConnection();
+    assert.equal(await switching, false);
+    assert.equal(viewer.getSnapshot().session?.id, current.id);
+    assert.equal(viewer.getSnapshot().inputReady, true);
+    assert.equal(viewer.getSnapshot().noticeError, false, "cancelling a device switch isn't a connection failure");
+    assert.equal(await viewer.deleteSimulator(current.device), false);
+    assert.equal(await viewer.deleteSimulator({ ...disposable, name: "Old name" }), false);
+    const removing = viewer.deleteSimulator(disposable);
+    assert.equal(await viewer.deleteSimulator(disposable), false, "ignore a second submission");
+    assert.equal(await removing, true);
+    assert.deepEqual(calls.filter(call => call.name === "simulator_delete").map(call => call.arguments), [{ deviceId: "booting", requireDisconnected: true }]);
+    assert.deepEqual(viewer.getSnapshot().hub.devices, [current.device]);
+    assert.equal(viewer.getSnapshot().session?.id, current.id, "removing the cancelled fixture leaves this session intact");
     await viewer.toggleConnection();
     await viewer.scanDevices();
     assert.equal(viewer.getSnapshot().session, undefined, "a remaining local session and stale focus cannot undo Disconnect");
-    assert.deepEqual(calls.filter(call => call.name === "device_connect").map(call => call.arguments), [{ deviceId: current.device.id }, { deviceId: current.device.id, share: true }]);
+    assert.deepEqual(calls.filter(call => call.name === "device_connect").map(call => call.arguments), [{ deviceId: current.device.id }, { deviceId: current.device.id, share: true }, { deviceId: "booting" }]);
   } finally {
     dispose?.();
     for (const [name, descriptor] of previous) {
@@ -125,7 +146,11 @@ function captured(data: string) {
   return { content: [{ type: "image", data, mimeType: "image/png" }], structuredContent: capture };
 }
 
-for (const mode of ["websocket", "relay-preview", "relay-host", "hevc-capture-failure", "hevc-decoder-failure", "hevc-preflight"] as const) test(`${mode} viewer ignores obsolete starts, exposes fresh stills on failure, and resumes video after Retry`, async t => {
+for (const mode of ["websocket", "relay-preview", "relay-host", "hevc-capture-failure", "hevc-decoder-failure", "hevc-preflight", "no-decoder", "motion", "lost-response"] as const) test(
+  mode === "lost-response" ? "lost mutation replies make the old screenshot read-only until a new frame arrives" :
+  mode === "motion" ? "live targets wait out slow navigation and remain usable on a continuously animated screen" :
+  mode === "no-decoder" ? "missing WebCodecs starts stills immediately and preserves hold duration" :
+  `${mode} viewer ignores obsolete starts, exposes fresh stills on failure, and resumes video after Retry`, async t => {
   const hevc = mode.startsWith("hevc");
   const relay = mode === "relay-preview" || mode === "relay-host";
   const host = mode === "relay-host";
@@ -139,7 +164,8 @@ for (const mode of ["websocket", "relay-preview", "relay-host", "hevc-capture-fa
   const gesture = new ViewerNode();
   const sockets: ViewerSocket[] = [];
   const decoders: ViewerDecoder[] = [];
-  const timers = new Map<number, { callback: () => void; delay: number }>();
+  let now = 0, snapshot = 70;
+  const timers = new Map<number, { callback: () => void; delay: number; at: number }>();
   const streams: Array<(result: unknown) => void> = [];
   const requestedCodecs: string[] = [];
   const probes: Array<(result: VideoDecoderSupport) => void> = [];
@@ -148,6 +174,12 @@ for (const mode of ["websocket", "relay-preview", "relay-host", "hevc-capture-fa
   let currentStream = "";
   const stops: string[] = [];
   const attachments: unknown[] = [];
+  const actions: unknown[] = [];
+  const stills: Array<(result: unknown) => void> = [];
+  let rejectReply = false;
+  let finishInput!: () => void;
+  const field = Object.assign(new EventTarget(), { focus() {}, blur() {}, value: "" });
+  if (mode === "no-decoder") Object.assign(frame, { dataset: {}, querySelector: () => field, ownerDocument: { defaultView: window } });
   const calls: string[] = [];
   let timerId = 0;
   let frameNumber = 0;
@@ -168,8 +200,26 @@ for (const mode of ["websocket", "relay-preview", "relay-host", "hevc-capture-fa
     if (name === "device_stream") { requestedCodecs.push(args.codec as string); return new Promise(resolve => { streams.push(resolve); }); }
     if (name === "device_stream_read") return new Promise(resolve => { reads.push({ streamId: args.streamId as string, resolve }); });
     if (name === "device_stream_stop") { stops.push(args.streamId as string); return { content: [], structuredContent: { stopped: true } }; }
+    if (name === "device_capture" && mode === "motion") {
+      const result = captured("still");
+      const value = result.structuredContent;
+      value.session = { ...current, accessibilityEnabled: true };
+      value.snapshot = args.background && now < 1800 ? 70 : snapshot;
+      value.hierarchy = value.snapshot === 70 ? "Old controls" : "Current controls";
+      if (args.screenshot === "never") { delete value.screenshot; result.content = []; }
+      return result;
+    }
     if (name === "device_capture") return captured("initial-still");
-    if (name === "device_action") return captured("action-still");
+    if (mode === "lost-response" && name === "device_frame") return new Promise(resolve => stills.push(resolve));
+    if (rejectReply && (name === "device_action" || name === "device_settings")) {
+      return { isError: true, content: [{ type: "text", text: "Lost device reply" }] };
+    }
+    if (name === "device_action") {
+      actions.push(args.action);
+      if (mode === "no-decoder") await new Promise<void>(resolve => { finishInput = resolve; });
+      return captured("action-still");
+    }
+    if (name === "device_keyboard") return { content: [], structuredContent: {} };
     if (name === "device_frame") return captured(`fallback-${++frameNumber}`);
     throw new Error(`Unexpected tool ${name}`);
   };
@@ -188,10 +238,11 @@ for (const mode of ["websocket", "relay-preview", "relay-host", "hevc-capture-fa
     matchMedia: () => ({ matches: false }),
     getComputedStyle: () => ({ maxHeight: "none" }),
     IntersectionObserver: class { observe() {} disconnect() {} },
-    VideoDecoder: BrowserDecoder, WebSocket: BrowserSocket,
+    VideoDecoder: mode === "no-decoder" || mode === "lost-response" ? undefined : BrowserDecoder, WebSocket: BrowserSocket,
+    ...(mode === "motion" ? { performance: { now: () => now } } : {}),
     EncodedVideoChunk: class { constructor(readonly init: EncodedVideoChunkInit) {} },
     Image: class { src = ""; async decode() {} },
-    setTimeout: (callback: () => void, delay: number) => { const id = ++timerId; timers.set(id, { callback, delay }); return id; },
+    setTimeout: (callback: () => void, delay: number) => { const id = ++timerId; timers.set(id, { callback, delay, at: now + delay }); return id; },
     clearTimeout: (id: number) => { timers.delete(id); },
     fetch: async (_url: string, init: RequestInit) => {
       const { name, arguments: args } = JSON.parse(init.body as string) as { name: string; arguments: Record<string, unknown> };
@@ -245,6 +296,162 @@ for (const mode of ["websocket", "relay-preview", "relay-host", "hevc-capture-fa
     const viewer = await import(module.href) as typeof import("../src/viewer-controller.js");
     await viewer.initializeViewer({ root: root as unknown as HTMLElement, screen: screen as unknown as HTMLImageElement, canvas: canvas as unknown as HTMLCanvasElement, frame: frame as unknown as HTMLElement, gesture: gesture as unknown as HTMLElement }).ready;
     if (host) await viewer.scanDevices();
+    if (mode === "motion") {
+      const advance = async (ms: number) => {
+        const end = now + ms;
+        for (;;) {
+          const next = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
+          if (!next || next[1].at > end) break;
+          now = next[1].at;
+          timers.delete(next[0]);
+          next[1].callback();
+          await flush();
+        }
+        now = end;
+      };
+      await openStream();
+      const draw = async (elapsed: number) => {
+        await advance(elapsed);
+        sockets[0]!.sendFrame("h264");
+        const decoder = decoders[0]!;
+        decoder.callbacks.output({ timestamp: decoder.chunks.at(-1)!.init.timestamp, displayWidth: 440, displayHeight: 956, close() {} } as unknown as VideoFrame);
+        await flush();
+      };
+      await draw(0);
+      viewer.setTargetsVisible(true);
+      await advance(0);
+      assert.ok(viewer.getSnapshot().targetsReady);
+      // The simulator still reported the old controls 380 ms into a 676 ms transition.
+      await draw(430);
+      for (let i = 0; i < 14; i++) {
+        await draw(50);
+        assert.equal(viewer.getSnapshot().targetsReady, false, "old controls must not reappear during navigation");
+        assert.equal(viewer.getSnapshot().liveInput, true);
+      }
+      snapshot = 71;
+      await advance(400);
+      assert.ok(viewer.getSnapshot().targetsReady);
+      assert.equal(viewer.getSnapshot().capture?.snapshot, 71, "refresh after navigation must bypass the old action result");
+      canvas.rect = frame.rect = { left: 0, top: 0, width: 440, height: 956 };
+      const steps: unknown[] = [];
+      viewer.setStepRecorder(point => steps.push(point));
+      const pointer = (type: string, clientX = 110) => frame.dispatchEvent(Object.assign(new Event(type), { pointerId: 7, button: 0, clientX, clientY: 239 }));
+      pointer("pointerdown");
+      snapshot++;
+      await viewer.refreshCapture();
+      pointer("pointerup");
+      assert.equal(steps.length, 0, "a tap cannot target a different control on release");
+      pointer("pointerdown");
+      window.dispatchEvent(new Event("blur"));
+      pointer("pointerup");
+      pointer("pointerdown");
+      pointer("pointermove", 170);
+      pointer("pointerup");
+      assert.equal(steps.length, 0, "focus loss and returning drags cannot become recorded taps");
+      pointer("pointerdown");
+      pointer("pointerup");
+      assert.deepEqual(steps, [{ x: 110, y: 239 }]);
+      viewer.setStepRecorder(undefined);
+
+      const { stepResult } = await import("../src/capture-media.js");
+      const action = (settled: boolean) => ({
+        content: [{ type: "image" as const, data: "still", mimeType: "image/png" }],
+        structuredContent: { ...captured("").structuredContent, snapshot, settled },
+      });
+      const count = calls.length;
+      await stepResult(action(true), current.id);
+      assert.equal(calls.length, count, "a settled step needs no extra capture");
+      const unsettled = action(false);
+      await stepResult(unsettled, current.id);
+      assert.deepEqual(calls.slice(count), ["device_capture"], "static controls over animation need one confirmation");
+      snapshot++;
+      await assert.rejects(stepResult(unsettled, current.id), /controls changed/);
+
+      const before = calls.length;
+      for (let i = 0; i < 65; i++) await draw(50);
+      assert.ok(viewer.getSnapshot().targetsReady, "static controls stay available over an animated background");
+      assert.ok(calls.slice(before).filter(name => name === "device_capture").length <= 4, "don't read the tree per frame");
+      snapshot++;
+      for (let i = 0; i < 24; i++) await draw(50);
+      assert.equal(viewer.getSnapshot().targetsReady, false, "changed controls require a fresh match during animation");
+      assert.equal(viewer.getSnapshot().liveInput, true);
+      return;
+    }
+    if (mode === "lost-response") {
+      screen.rect = { left: 0, top: 0, width: 440, height: 956 };
+      const tap = () => {
+        for (const type of ["pointerdown", "pointerup"]) {
+          frame.dispatchEvent(Object.assign(new Event(type), { pointerId: 1, button: 0, clientX: 110, clientY: 320 }));
+        }
+      };
+      const refresh = async (data: string) => {
+        fireTimer(60);
+        stills.shift()!(captured(data));
+        await flush();
+        assert.equal(screen.src, `data:image/png;base64,${data}`);
+        assert.equal(viewer.getSnapshot().inputReady, true);
+      };
+      rejectReply = true;
+      tap();
+      await flush();
+      assert.equal(viewer.getSnapshot().notice, "Lost device reply");
+      assert.equal(viewer.getSnapshot().busy, false);
+      assert.equal(viewer.getSnapshot().inputReady, false);
+      assert.equal(screen.src, "data:image/png;base64,initial-still");
+      tap();
+      assert.equal(calls.filter(name => name === "device_action").length, 1);
+      await refresh("after-tap");
+
+      assert.equal(await viewer.changeSettings(), false);
+      assert.equal(viewer.getSnapshot().inputReady, true, "a failed read alone cannot disable input");
+      assert.equal(await viewer.changeSettings({ appearance: "dark" }), false);
+      assert.equal(viewer.getSnapshot().inputReady, false);
+      await refresh("after-settings");
+
+      fireTimer(60);
+      await assert.rejects(viewer.connectedCall("device_settings", { settings: { appearance: "light" } }), /Lost device reply/);
+      stills.shift()!(captured("stale"));
+      await flush();
+      assert.equal(viewer.getSnapshot().inputReady, false, "a read started before the failure cannot restore input");
+      await refresh("after-comparison");
+      rejectReply = false;
+      tap();
+      await flush();
+      assert.equal(calls.filter(name => name === "device_action").length, 2, "the blocked tap is never replayed");
+      return;
+    }
+    if (mode === "no-decoder") {
+      assert.equal(viewer.getSnapshot().videoRetrying, false);
+      assert.ok(viewer.getSnapshot().inputReady);
+      screen.rect = { left: 0, top: 0, width: 440, height: 956 };
+      for (const [type, timeStamp] of [["pointerdown", 100], ["pointerup", 980]] as const) {
+        const event = Object.assign(new Event(type), { pointerId: 1, button: 0, clientX: 110, clientY: 320 });
+        Object.defineProperty(event, "timeStamp", { value: timeStamp });
+        frame.dispatchEvent(event);
+      }
+      field.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "Enter" }));
+      await flush();
+      assert.deepEqual(actions, [{ type: "tap", x: 110, y: 320, duration: 0.88 }]);
+      assert.ok(!calls.includes("device_keyboard"), "typing can't interrupt a still gesture that changes focus");
+      finishInput();
+      await flush();
+      assert.ok(calls.includes("device_keyboard"));
+      assert.ok(viewer.getSnapshot().refreshing);
+      fireTimer(60);
+      await flush();
+      assert.equal(viewer.getSnapshot().refreshing, false);
+      assert.equal(screen.src, "data:image/png;base64,fallback-1");
+      assert.ok(!calls.includes("device_stream"));
+      const pending = viewer.connectedCall("device_action", { action: { type: "tap", x: 110, y: 320 }, settle: true });
+      viewer.setLive(false);
+      viewer.setLive(true);
+      fireTimer(60);
+      await flush();
+      assert.equal(viewer.getSnapshot().inputReady, true);
+      finishInput();
+      await assert.rejects(pending, /viewer changed/i, "an interrupted replay cannot continue after resuming the same device");
+      return;
+    }
     if (mode === "hevc-preflight") {
       assert.equal(streams.length, 0);
       document.hidden = true;
@@ -301,14 +508,20 @@ for (const mode of ["websocket", "relay-preview", "relay-host", "hevc-capture-fa
     if (relay) await deliverBatch("another-session");
     else await failStream();
     assert.equal(viewer.getSnapshot().videoReady, false);
-    assert.equal(canvas.hidden, true);
+    assert.equal(canvas.hidden, false, "don't expose the old screenshot while reconnecting");
     assert.equal(frame.hidden, false);
+    assert.equal(viewer.getSnapshot().videoRetrying, true);
+    assert.equal(viewer.getSnapshot().inputReady, false);
+    fireTimer(60);
+    await flush();
+    assert.equal(screen.src, "data:image/png;base64,fallback-1");
+    assert.equal(viewer.getSnapshot().inputReady, true, "a fresh still restores input during reconnect");
     await viewer.performAction({ type: "button", button: "home" });
     assert.equal(screen.src, "data:image/png;base64,action-still");
     assert.equal(canvas.hidden, true);
 
-    // Retry delays grow, then still-frame polling takes over after four failures.
-    for (const delay of [500, 1000, 2000]) {
+    // A previously working stream reconnects at once. Failed starts back off.
+    for (const delay of [0, 1000, 2000]) {
       fireTimer(delay);
       await openStream();
       await failStream();
@@ -317,13 +530,15 @@ for (const mode of ["websocket", "relay-preview", "relay-host", "hevc-capture-fa
     fireTimer(60);
     await flush();
     assert.ok(calls.includes("device_frame"));
-    assert.equal(screen.src, "data:image/png;base64,fallback-1");
+    assert.equal(screen.src, "data:image/png;base64,fallback-2");
+    assert.equal(viewer.getSnapshot().videoRetrying, false);
     assert.equal(canvas.hidden, true);
 
     viewer.setLive(false);
     assert.equal(timers.size, 0, "paused fallback does not poll or reconnect");
     viewer.setLive(true);
     await openStream();
+    assert.equal(viewer.getSnapshot().inputReady, false, "resuming must wait for a fresh image");
     if (relay) await deliverBatch();
     if (!relay) sockets.at(-1)!.sendFrame(requestedCodecs.at(-1)!);
     decoders.at(-1)!.callbacks.output({ timestamp: decoders.at(-1)!.chunks.at(-1)!.init.timestamp, displayWidth: 440, displayHeight: 956, close() {} } as unknown as VideoFrame);
@@ -333,7 +548,8 @@ for (const mode of ["websocket", "relay-preview", "relay-host", "hevc-capture-fa
     assert.equal(viewer.getSnapshot().videoError, false);
 
     viewer.retryVideo();
-    assert.equal(canvas.hidden, true);
+    assert.equal(canvas.hidden, false);
+    assert.equal(viewer.getSnapshot().inputReady, false);
     if (relay) {
       const oldDecoder = decoders.at(-1)!;
       const chunks = oldDecoder.chunks.length;
@@ -347,12 +563,29 @@ for (const mode of ["websocket", "relay-preview", "relay-host", "hevc-capture-fa
     decoders.at(-1)!.callbacks.output({ timestamp: decoders.at(-1)!.chunks.at(-1)!.init.timestamp, displayWidth: 440, displayHeight: 956, close() {} } as unknown as VideoFrame);
     await flush();
     assert.equal(viewer.getSnapshot().videoReady, true);
+    if (mode === "websocket") {
+      canvas.rect = screen.rect = { left: 0, top: 0, width: 440, height: 956 };
+      rejectReply = true;
+      assert.equal(await viewer.performAction({ type: "button", button: "lock" }), false);
+      assert.equal(viewer.getSnapshot().liveInput, true, "a failed action does not freeze healthy live video");
+      viewer.setLive(false);
+      assert.equal(canvas.hidden, false, "pause must leave the displayed frame intact");
+      const requests = calls.length;
+      assert.equal(await viewer.performAction({ type: "button", button: "home" }), false);
+      assert.equal(await viewer.changeSettings({ appearance: "dark" }), false);
+      await assert.rejects(viewer.connectedCall("simulator_utilities", { operation: { type: "openURL" } }), /Resume/);
+      for (const type of ["pointerdown", "pointerup"]) {
+        frame.dispatchEvent(Object.assign(new Event(type), { pointerId: 1, button: 0, clientX: 120, clientY: 320 }));
+      }
+      frame.dispatchEvent(Object.assign(new Event("wheel"), { deltaX: 0, deltaY: 100 }));
+      assert.equal(calls.length, requests, "a frozen frame is read-only");
+    }
     window.dispatchEvent(new Event("pagehide"));
     assert.equal(viewer.getSnapshot().ended, true);
     assert.equal(timers.size, 0);
     assert.ok(sockets.every(socket => socket.closes === 1));
     assert.ok(decoders.every(decoder => decoder.state === "closed"));
-    if (relay) assert.equal(stops.length, streamNumber, "every relay is stopped exactly once");
+    assert.equal(stops.length, streamNumber, "every stream is stopped exactly once");
   } finally {
     window.dispatchEvent(new Event("pagehide"));
     for (const [name, descriptor] of previous) {
@@ -377,7 +610,18 @@ test("live video keeps one read pending and streams touches and Home without Xco
   const tool = async (name: string, args: Record<string, unknown>) => {
     calls.push({ name, args });
     if (name === "sim_stage_status") return { content: [], structuredContent: { devices: [current.device], sessions: [current], warnings: [] } };
-    if (name === "device_capture") return captured("still");
+    if (name === "device_capture") {
+      const result = captured("still");
+      if (args.accessibilityEnabled) {
+        result.structuredContent.session = { ...current, accessibilityEnabled: true };
+        result.structuredContent.hierarchy = "Button: Settings";
+      }
+      if (args.screenshot === "never") {
+        delete result.structuredContent.screenshot;
+        result.content = [];
+      }
+      return result;
+    }
     if (name === "device_stream") return { content: [], structuredContent: { sessionId: current.id, streamId: "1".padStart(48, "0"), url: "ws://blocked", format: "h264", codec: "avc1.42E01F", fps: 60 } };
     if (name === "device_stream_read") return new Promise(resolve => { reads.push({ resolve }); });
     if (name === "device_input") return new Promise(resolve => { inputs.push({ events: args.events as unknown[], resolve }); });
@@ -407,8 +651,8 @@ test("live video keeps one read pending and streams touches and Home without Xco
   const previous = Object.keys(replacements).map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
   for (const [name, value] of Object.entries(replacements)) Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
   const flush = async () => { for (let index = 0; index < 4; index++) await new Promise<void>(resolve => setImmediate(resolve)); };
-  const pointer = (type: string, clientX: number, clientY: number, timeStamp: number) => {
-    const event = Object.assign(new Event(type), { button: 0, pointerId: 7, clientX, clientY });
+  const pointer = (type: string, clientX: number, clientY: number, timeStamp: number, extras: Partial<PointerEvent> = {}) => {
+    const event = Object.assign(new Event(type), { button: 0, pointerId: 7, clientX, clientY, ...extras });
     Object.defineProperty(event, "timeStamp", { value: timeStamp });
     frame.dispatchEvent(event);
   };
@@ -422,14 +666,25 @@ test("live video keeps one read pending and streams touches and Home without Xco
     reads[0]!.resolve(batch(0, [0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0xaa, 0, 0, 1, 0x68, 0xbb, 0, 0, 0, 1, 0x65, 0xcc]));
     await flush();
     assert.equal(reads.length, 2, "the next read starts once a batch arrives");
-    reads[1]!.resolve(batch(1, [0, 0, 1, 0x41, 0xcc]));
+    const activity = [{ id: 1, summary: "Tap Settings", at: new Date().toISOString() }];
+    reads[1]!.resolve(batch(1, [0, 0, 1, 0x41, 0xcc], { activity }));
     await flush();
     assert.deepEqual(decoders[0]!.chunks.map(chunk => chunk.init.type), ["key", "delta"]);
     decoders[0]!.callbacks.output({ timestamp: decoders[0]!.chunks.at(-1)!.init.timestamp, displayWidth: 402, displayHeight: 874, close() {} } as unknown as VideoFrame);
     await flush();
     assert.equal(viewer.getSnapshot().liveInput, true);
 
+    viewer.setTargetsVisible(true);
+    await viewer.setAccessibility(true);
+    assert.equal(calls.at(-1)?.args.screenshot, "never", "an accessibility refresh should reuse the displayed live pixels");
+    await viewer.connectedCall("device_capture", { accessibilityEnabled: false, updateAccessibilityPreference: false });
+    assert.equal(viewer.getSnapshot().activity?.summary, "Tap Settings");
+    assert.ok(viewer.getSnapshot().session?.accessibilityEnabled, "a one-off screenshot cannot change viewer preferences");
+    assert.equal(viewer.getSnapshot().targetsReady, true);
     pointer("pointerdown", 150, 150, 1000);
+    assert.equal(viewer.getSnapshot().activity, undefined, "local input clears a prior agent mark");
+    assert.equal(viewer.getSnapshot().targetsReady, false, "a gesture immediately retires old accessibility targets");
+    assert.equal(await viewer.performAction({ type: "tap", element: { ref: "e1" } }), false);
     await flush();
     assert.deepEqual(inputs.map(input => input.events), [[{ type: "down", x: 0.25, y: 0.25, dt: 0 }]]);
     pointer("pointermove", 150, 170, 1016);
@@ -444,26 +699,57 @@ test("live video keeps one read pending and streams touches and Home without Xco
     await flush();
     assert.deepEqual(inputs[2]!.events, [{ type: "up", x: 0.25, y: 0.35, dt: 17 }]);
     inputs[2]!.resolve({ content: [], structuredContent: { delivered: 1 } });
+    await flush();
+    pointer("pointerdown", 150, 150, 1100, { altKey: true });
+    assert.deepEqual(inputs.at(-1)!.events, [{ type: "down", x: 0.25, y: 0.25, second: { x: 0.49, y: 0.25 }, dt: 50 }]);
+    window.dispatchEvent(new Event("blur"));
+    pointer("lostpointercapture", 150, 150, 1120);
+    pointer("pointerup", 150, 150, 1125);
+    assert.deepEqual(inputs.slice(3).flatMap(i => i.events).map(e => (e as PointerEvent).type), ["down", "cancel"]);
+    assert.equal(frame.captured.size, 0);
+    inputs.at(-1)!.resolve({ content: [], structuredContent: { delivered: 1 } });
+    inputs.at(-2)!.resolve({ isError: true, content: [{ type: "text", text: "Superseded by cancel" }] });
+    await flush();
+    assert.equal(viewer.getSnapshot().liveInput, true, "a late cancelled request must not degrade input");
+
+    pointer("pointerdown", 150, 150, 1200, { pointerType: "touch" });
+    pointer("pointerdown", 250, 150, 1210, { pointerType: "touch", pointerId: 8 });
+    pointer("pointermove", 270, 150, 1220, { pointerType: "touch", pointerId: 8 });
+    pointer("pointerup", 270, 150, 1230, { pointerType: "touch", pointerId: 8 });
+    pointer("pointerup", 150, 150, 1240, { pointerType: "touch" });
+    inputs.at(-1)!.resolve({ content: [], structuredContent: { delivered: 1 } });
+    await flush();
+    assert.deepEqual(inputs.at(-1)!.events, [
+      { type: "move", x: 0.25, y: 0.25, second: { x: 0.75, y: 0.25 }, dt: 10 },
+      { type: "move", x: 0.25, y: 0.25, second: { x: 0.85, y: 0.25 }, dt: 10 },
+      { type: "move", x: 0.25, y: 0.25, dt: 10 },
+      { type: "up", x: 0.25, y: 0.25, dt: 10 },
+    ]);
+    assert.equal(frame.captured.size, 0);
+    inputs.at(-1)!.resolve({ content: [], structuredContent: { delivered: 4 } });
     await viewer.performAction({ type: "button", button: "home" });
     await flush();
-    assert.equal(inputs[3]!.events.length, 1);
-    assert.equal((inputs[3]!.events[0] as { type: string }).type, "home");
+    assert.equal(inputs.at(-1)!.events.length, 1);
+    assert.equal((inputs.at(-1)!.events[0] as { type: string }).type, "home");
     assert.equal(calls.some(call => call.name === "device_action"), false, "live input never waits on Xcode");
 
     // A failed live delivery falls back to Xcode input for the next gesture.
-    inputs[3]!.resolve({ isError: true, content: [{ type: "text", text: "Live input is unavailable: SimulatorKit is missing." }] });
+    const liveAttempts = inputs.length;
+    inputs.at(-1)!.resolve({ isError: true, content: [{ type: "text", text: "Live input is unavailable: SimulatorKit is missing." }] });
     await flush();
     assert.equal(viewer.getSnapshot().liveInput, false);
-    assert.match(viewer.getSnapshot().notice, /SimulatorKit is missing\. Using Xcode input instead/);
+    assert.match(viewer.getSnapshot().inputError!, /SimulatorKit is missing/);
     pointer("pointerdown", 150, 150, 2000);
     pointer("pointerup", 150, 150, 2050);
     await flush();
-    assert.equal(inputs.length, 4);
+    assert.equal(inputs.length, liveAttempts);
     assert.deepEqual(calls.find(call => call.name === "device_action")!.args.action, { type: "tap", x: 110, y: 239 });
+    assert.match(viewer.getSnapshot().inputError!, /SimulatorKit is missing/, "successful slow input doesn't hide a failed live delivery");
 
     // A device the agent connected before the viewer opened is not followed; a later one is.
-    reads[2]!.resolve(batch(2, [0, 0, 1, 0x41, 0xcc], { focus: { deviceId: "stale", deviceName: "Stale Simulator", at: "2000-01-01T00:00:00.000Z" } }));
+    reads[2]!.resolve(batch(2, [0, 0, 1, 0x41, 0xcc], { activity, focus: { deviceId: "stale", deviceName: "Stale Simulator", at: "2000-01-01T00:00:00.000Z" } }));
     await flush();
+    assert.equal(viewer.getSnapshot().activity, undefined, "a repeated activity does not restore an obsolete mark");
     assert.equal(calls.some(call => call.name === "device_connect"), false);
     reads[3]!.resolve(batch(3, [0, 0, 1, 0x41, 0xcc], { focus: { deviceId: "other", deviceName: "Other Simulator", at: new Date(Date.now() + 1000).toISOString() } }));
     await flush();
@@ -544,7 +830,6 @@ test("surface attachments dispose listeners and ignore late observations and act
     existing = false;
     const currentNodes = nodes();
     mounted = viewer.initializeViewer(currentNodes);
-    viewer.setLive(false);
     await mounted.ready;
     lateCapture!(captured("obsolete-still"));
     await old.ready;
@@ -615,7 +900,7 @@ test("switching devices resets still polling without letting an old completion c
   const viewer = await import("../src/viewer-controller.js");
   const flush = async () => { for (let index = 0; index < 4; index++) await new Promise<void>(resolve => setImmediate(resolve)); };
   const poll = () => {
-    const scheduled = [...timers].find(([, timer]) => timer.delay === 60);
+    const scheduled = [...timers][0];
     assert.ok(scheduled, "the current device has a still poll scheduled");
     timers.delete(scheduled[0]);
     scheduled[1].callback();
@@ -643,6 +928,28 @@ test("switching devices resets still polling without letting an old completion c
     poll();
     await flush();
     assert.equal(frames.length, 3, "polling continues after the current request completes");
+    viewer.setLive(false);
+    viewer.setLive(true);
+    poll();
+    assert.equal(frames.length, 4, "resume must not block on a pre-pause request");
+    frames[2]!.resolve(observation(selected, "stale-before-pause"));
+    await flush();
+    assert.equal(viewer.getSnapshot().inputReady, false);
+    assert.equal(screen.src, "data:image/png;base64,second-frame");
+    frames[3]!.resolve(observation(selected, "fresh-after-resume"));
+    await flush();
+    assert.equal(viewer.getSnapshot().inputReady, true);
+    assert.equal(screen.src, "data:image/png;base64,fresh-after-resume");
+    poll();
+    frames[4]!.resolve({ isError: true, content: [{ type: "text", text: "Display disconnected" }] });
+    await flush();
+    assert.equal(viewer.getSnapshot().inputReady, false);
+    assert.equal(viewer.getSnapshot().notice, "Display disconnected");
+    poll();
+    frames[5]!.resolve(observation(selected, "recovered"));
+    await flush();
+    assert.equal(viewer.getSnapshot().inputReady, true);
+    assert.equal(viewer.getSnapshot().noticeError, false, "a recovered display retires its own stale warning");
   } finally {
     mounted?.dispose();
     for (const [name, descriptor] of previous) {
@@ -711,6 +1018,7 @@ test("switching video devices resets coordinate refresh and protects the new ref
   const reads: Array<{ session: Session; resolve: (value: unknown) => void }> = [];
   const streamIds = new Map<string, string>();
   const sequences = new Map<string, number>();
+  const utilities: unknown[] = [];
   const observation = (session: Session, data: string, landscape = false) => ({ ...captured(data), structuredContent: { ...captured("").structuredContent, session, coordinateSpace: landscape ? { width: 956, height: 440 } : { width: 440, height: 956 } } });
   const replacements = {
     document, window, performance: { now: () => now },
@@ -734,6 +1042,7 @@ test("switching video devices resets coordinate refresh and protects the new ref
         streamIds.set(selected.id, streamId);
         result = { content: [], structuredContent: { sessionId: selected.id, streamId, url: "ws://blocked", format: "h264", codec: "avc1.42E01F", fps: 60 } };
       } else if (name === "device_stream_read") result = await new Promise(resolve => reads.push({ session: selected, resolve }));
+      else if (name === "simulator_utilities") { utilities.push(args); result = { content: [], structuredContent: {} }; }
       else if (name === "device_stream_stop") result = { content: [], structuredContent: { stopped: true } };
       else throw new Error(`Unexpected tool ${name}`);
       return { ok: true, async json() { return result; } };
@@ -768,6 +1077,11 @@ test("switching video devices resets coordinate refresh and protects the new ref
     await flush();
     await showLandscape();
     assert.equal(pending.length, 2, "the second device can refresh while the old device's request is pending");
+    const transfer = crypto.randomUUID();
+    const old = { sessionId: current.id };
+    await assert.rejects(viewer.connectedCall("simulator_utilities", { operation: { type: "import", transfer } }, old), /Resume/);
+    await viewer.connectedCall("simulator_utilities", { operation: { type: "cancel", transfer } }, old);
+    assert.deepEqual(utilities, [{ sessionId: current.id, operation: { type: "cancel", transfer } }]);
     pending[0]!.resolve(observation(pending[0]!.session, "obsolete-coordinates", true));
     await flush();
     now = 6000;
@@ -841,6 +1155,11 @@ test('video downsizing waits for sustained shrink and cancels a rebound before r
     timers.delete(deferred[0]); deferred[1].callback(); await flush();
     assert.equal(sockets[0]!.closes, 1);
     assert.equal(requests.at(-1), 576);
+    screen.rect = { left: 0, top: 0, width: 102, height: 224 };
+    resized();
+    const tiny = [...timers].find(([, timer]) => timer.delay === 500)!;
+    timers.delete(tiny[0]); tiny[1].callback(); await flush();
+    assert.equal(requests.at(-1), 320, 'a small inspector uses the minimum stream size instead of full resolution');
     mounted.dispose();
     assert.equal(disconnected, 1);
     assert.equal(shrinkTimers().length, 0);
@@ -881,8 +1200,10 @@ for (const delayInput of [false, true]) test(`resize regrows independently of in
       const { name, arguments: args } = JSON.parse(init.body as string);
       if (name === 'device_input') await new Promise<void>(resolve => { inputs.push({ events: args.events, resolve }); if (!delayInput) resolve(); });
       const result = name === 'sim_stage_status' ? { content: [], structuredContent: { devices: [current.device], sessions: [current], warnings: [] } }
+        : name === 'device_input' ? { content: [], structuredContent: { delivered: args.events.length } }
         : name === 'device_capture' ? captured('still')
-        : name === 'device_stream' ? (requests.push(args.maxDimension), { content: [], structuredContent: { sessionId: current.id, streamId: String(requests.length).padStart(48, '0'), url: 'ws://unused', codec: 'avc1.42E01F', format: 'h264', fps: 60 } })
+        : name === 'device_stream' ? (requests.push(args.maxDimension), { content: [], structuredContent: { sessionId: current.id, streamId: String(requests.length).padStart(48, '0'), url: 'ws://unused', codec: 'avc1.42E01F', format: 'h264', fps: 60, resizable: true } })
+        : name === 'device_stream_resize' ? (requests.push(args.maxDimension), { content: [], structuredContent: { accepted: true } })
         : { content: [], structuredContent: { stopped: true } };
       return { ok: true, async json() { return result; } };
     },
@@ -920,12 +1241,13 @@ for (const delayInput of [false, true]) test(`resize regrows independently of in
       inputs[0]!.resolve(); await flush();
       assert.deepEqual(inputs[1]!.events.map(event => event.type), ['move', 'up']);
       await fireResize();
-      assert.equal(sockets[0]!.closes, 0, 'final input batch must complete before stopping its stream');
+      assert.deepEqual(requests, [960], 'the final batch must complete before resizing');
       inputs[1]!.resolve();
     }
     await flush();
     await fireResize();
-    assert.equal(sockets[0]!.closes, 1);
+    assert.equal(sockets[0]!.closes, 0);
+    assert.equal(viewer.getSnapshot().liveInput, true, 'resizing does not suspend input');
     assert.equal(requests.at(-1), 576);
     // Model the smaller decoded canvas. Its intrinsic rectangle stays small
     // while the available stage grows, as it does at 1x DPR in a real browser.
@@ -934,6 +1256,7 @@ for (const delayInput of [false, true]) test(`resize regrows independently of in
     assert.equal(screen.rect.height, 560);
     await fireResize();
     assert.equal(requests.at(-1), 960, 'regrowth is measured from available CSS limits, independently of the small canvas');
+    assert.equal(sockets.length, 1, 'resizing reuses the original connection');
     mounted.dispose();
     assert.equal(disconnected, 1);
     assert.equal(shrinkTimers().length, 0);

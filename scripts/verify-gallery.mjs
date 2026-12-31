@@ -47,12 +47,14 @@ try {
     if (key.startsWith("composer")) assert.equal(bytes[25], 6, `${key} must preserve RGBA transparency`);
   }
   const overlay = JSON.parse(await readFile(join(directory, ".codex-plugin", "plugin.json"), "utf8"));
+  assert.equal(overlay.version, manifest.version);
   assert.deepEqual(overlay.interface, listing);
   assert.equal(overlay.skills, "./skills/");
   assert.deepEqual(await readFile(join(directory, "skills", "drive-simulator", "SKILL.md")), await readFile(join(root, "plugins", "sim-stage", "skills", "drive-simulator", "SKILL.md")), "The ZIP must ship the current agent skill");
   assert.equal(overlay.apps ?? null, null);
   assert.equal(overlay.extensions["com.openai"].apps ?? null, null);
   assert.deepEqual(overlay.extensions["com.openai"].review, extension.review);
+  assert.deepEqual(overlay.extensions["com.openai"].publication, extension.publication);
   const mcp = JSON.parse(await readFile(join(directory, "mcp.json"), "utf8"));
   assert.equal(mcp.$schema, "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json");
   assert.equal(Object.keys(mcp.mcpServers).length, 1);
@@ -62,7 +64,11 @@ try {
   assert.equal(configuration.cwd, "./");
   assert.deepEqual(configuration.args, ["./dist/server.js"]);
   assert.deepEqual(JSON.parse(await readFile(join(directory, ".mcp.json"), "utf8")).mcpServers["sim-stage"], { command: "bun", args: ["./dist/server.js"], cwd: "./" }, "The ZIP's Codex overlay also runs its bundled server");
-  await smokeArtifact({ name: "sim-stage ZIP", version, command: process.execPath, args: configuration.args.map(arg => resolve(directory, arg)), cwd: resolve(directory, configuration.cwd), additionalTools: extension.review.test_cases.positive.flatMap(testCase => testCase.tools_triggered.split(", ")) });
+  await smokeArtifact({
+    name: "sim-stage ZIP", version, command: configuration.command, args: configuration.args,
+    cwd: resolve(directory, configuration.cwd),
+    additionalTools: extension.review.test_cases.positive.flatMap(testCase => testCase.tools_triggered.split(", ")),
+  });
   for (const file of ["server.js", "app.js", "app.css", "simulator-stream", "THIRD_PARTY_NOTICES.txt", "LICENSE", "NOTICE"]) {
     assert.deepEqual(await readFile(join(directory, "dist", file)), await readFile(join(root, "packages", "sim-stage-mcp", "dist", file)));
   }
