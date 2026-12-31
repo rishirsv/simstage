@@ -27,13 +27,13 @@ test("summaries keep controls and content, and drop wrappers, duplicates and rep
   assert.equal(settings.elements.filter(element => element.label === "Dictate").length, 1);
   assert.equal(settings.elements.some(element => /scroll bar/.test(element.label ?? "")), false);
   assert.deepEqual(settings.elements.map(element => element.ref).slice(0, 3), ["e1", "e2", "e3"]);
-  assert.equal(formatElement(settings.elements.find(element => element.label === "General")!), '[e6] Button "General" id="com.apple.settings.general" @ 201,406.3 370×52');
+  assert.equal(formatElement(settings.elements.find(element => element.label === "General")!), 'e6 Button "General" id="com.apple.settings.general" @201,406.3 370×52');
 });
 
 test("resolution prefers exact labels and controls, and explains ambiguity", () => {
   const { elements } = summarizeHierarchy(fixture("springboard"), bounds);
   assert.equal(resolveElement(elements, { label: "settings" }).point.x, 339.8);
-  assert.throws(() => resolveElement(elements, { label: "Maps" }), /2 elements match[\s\S]*\[e1\][\s\S]*\[e5\]/);
+  assert.throws(() => resolveElement(elements, { label: "Maps" }), /2 elements match[\s\S]*\ne1 Icon "Maps"[\s\S]*\ne5 Icon "Maps"/);
   assert.equal(resolveElement(elements, { label: "Maps", index: 1 }).point.y, 334);
   assert.equal(resolveElement(elements, { label: "Mess" }).label, "Messages");
   assert.throws(() => resolveElement(elements, { label: "Nope" }), /No element matches/);

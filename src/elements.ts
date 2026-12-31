@@ -162,13 +162,13 @@ export function summarizeHierarchy(hierarchy: string, bounds: { width: number; h
 const quote = (text: string, limit = 80) => JSON.stringify(text.length > limit ? `${text.slice(0, limit - 1)}…` : text);
 
 export function formatElement(element: ScreenElement): string {
-  const parts = [`[${element.ref}]`, element.role];
+  const parts = [element.ref, element.role];
   if (element.label) parts.push(quote(element.label));
   if (element.identifier) parts.push(`id=${quote(element.identifier, 60)}`);
   if (element.value) parts.push(`value=${element.role === 'SecureTextField' ? '"[redacted]"' : quote(element.value, 40)}`);
   if (element.placeholder) parts.push(`placeholder=${quote(element.placeholder, 40)}`);
   for (const flag of ['selected', 'disabled', 'focused'] as const) if (element[flag]) parts.push(flag);
-  parts.push(`@ ${element.point.x},${element.point.y}`, `${Math.round(element.frame.width)}×${Math.round(element.frame.height)}`);
+  parts.push(`@${element.point.x},${element.point.y}`, `${Math.round(element.frame.width)}×${Math.round(element.frame.height)}`);
   return parts.join(' ');
 }
 

@@ -75,14 +75,15 @@ test("model text lists elements while the raw hierarchy travels only in _meta fo
   const result = captureResult(capture);
   const text = (result.content[0] as { text: string }).text;
   assert.match(text, /App: com\.apple\.Preferences/);
-  assert.match(text, /image is a tap coordinate/);
-  assert.match(text, /\[e1\] Button "General" id="com\.apple\.settings\.general" @ 201,406\.3/);
+  assert.match(text, /Screenshot pixels match tap coordinates/);
+  assert.match(text, /Snapshot: 4[\s\S]*Refs require snapshot/);
+  assert.match(text, /^e1 Button "General" id="com\.apple\.settings\.general" @201,406\.3 370×52$/m);
   assert.equal(text.includes("Window {{"), false);
   const state = result._meta?.[DATA_META_KEY] as Record<string, unknown>;
   assert.equal(state.hierarchy, undefined);
   assert.equal(JSON.stringify(state).includes("General"), false);
   assert.equal(result._meta?.[HIERARCHY_META_KEY], capture.hierarchy);
-  assert.match((captureResult(frame()).content[0] as { text: string }).text, /scale positions/);
+  assert.match((captureResult(frame()).content[0] as { text: string }).text, /1170×2532 px\. Scale positions to screen points/);
   assert.match((captureResult({ ...capture, settings: { appearance: "dark", textSize: "large", reduceMotion: false } }).content[0] as { text: string }).text, /Settings: appearance dark, textSize large, reduceMotion false\./);
   assert.equal((captureResult(frame()).content[0] as { text: string }).text.includes("Settings:"), false);
   assert.match((captureResult(frame(false)).content[0] as { text: string }).text, /elements are hidden/);
@@ -101,7 +102,9 @@ test("secure field values stay out of both model text and viewer metadata", () =
 test("session tools explain to the model how each session was obtained and keep viewer data in _meta", async () => {
   const { hub, calls } = fakeHub();
   const connected = await callHubTool(hub, "device_connect", { deviceId: "simulator-one" });
-  assert.match((connected.content[0] as { text: string }).text, new RegExp(`Connected to Test iPhone \\(simulator, iOS 27\\)\\. Session ID: ${session.id}\\..*viewer now shows this device`));
+  const text = (connected.content[0] as { text: string }).text;
+  assert.match(text, new RegExp(`Connected to Test iPhone \\(simulator, iOS 27\\)\\. Session ID: ${session.id}\\..*viewer now shows this device`));
+  assert.equal(text.split(session.id).length - 1, 1, "the session ID only appears in the connection heading");
   const data = connected._meta?.[DATA_META_KEY] as Session & { observation: Capture };
   assert.equal(data.id, session.id);
   assert.deepEqual(data.observation.coordinateSpace, frame().coordinateSpace);
@@ -131,7 +134,7 @@ test("a text-only result says the screenshot was left out and how to request it"
   const result = captureResult(capture);
   assert.deepEqual(result.content.map(item => item.type), ["text"]);
   assert.equal((result._meta?.[DATA_META_KEY] as Record<string, unknown>).screenshot, undefined);
-  assert.match((result.content[0] as { text: string }).text, /No screenshot attached; the elements below describe the screen\. Pass screenshot: "always"/);
+  assert.match((result.content[0] as { text: string }).text, /No screenshot.*screenshot: "always"/);
 });
 
 test("disabling the hierarchy passes the view preference through and omits tree data from the result", async () => {

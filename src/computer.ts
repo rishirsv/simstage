@@ -12,20 +12,20 @@ export const computerTargetSchema = z.union([
   z.number().int().positive(),
   z.string().regex(/^e[1-9]\d*$/),
   elementTargetSchema.refine(value => !!(value.ref || value.label || value.identifier), "Choose an element ref, label, or identifier."),
-]).describe("A logical [x,y] point, element number, e-ref, or accessibility selector. Element numbers and refs require the snapshot from simulator_get_state.");
+]).describe("Logical [x,y], element number, ref or accessibility selector.");
 export type ComputerTarget = z.infer<typeof computerTargetSchema>;
 
 const sessionId = z.string().uuid();
-export const screenshotOption = screenshotModeSchema.default("auto").describe("\"auto\" attaches a screenshot only when the element list cannot describe the screen; \"always\" attaches one for visual checks; \"never\" returns text only.");
-const snapshot = z.number().int().positive().optional().describe("Snapshot from simulator_get_state; required when using an element number or ref. Stale snapshots are rejected before input.");
+export const screenshotOption = screenshotModeSchema.default("auto").describe("Auto adds an image for sparse screens. Choose always for visuals or never for text only.");
+const snapshot = z.number().int().positive().optional().describe("Latest simulator_get_state snapshot. Required for refs and numbers. Stale snapshots rejected.");
 const actionOptions = {
   sessionId, snapshot, screenshot: screenshotOption,
-  settle: z.boolean().optional().describe("Wait for animations before returning the resulting screen and accessibility state (default true)."),
+  settle: z.boolean().optional().describe("Wait for animations (default true)."),
 };
 export const computerInputs = {
   simulator_get_state: z.object({ sessionId, screenshot: screenshotOption }),
   simulator_screenshot: z.object({ sessionId }),
-  simulator_click: z.object({ ...actionOptions, target: computerTargetSchema, clickCount: z.union([z.literal(1), z.literal(2)]).default(1), duration: z.number().min(0.1).max(5).optional().describe("Hold duration in seconds for a long press; omit for an ordinary click.") })
+  simulator_click: z.object({ ...actionOptions, target: computerTargetSchema, clickCount: z.union([z.literal(1), z.literal(2)]).default(1), duration: z.number().min(0.1).max(5).optional().describe("Hold seconds for a long press only.") })
     .refine(value => value.clickCount === 1 || value.duration === undefined, "A double click cannot also be a long press."),
   simulator_drag: z.object({ ...actionOptions, from: coordinatePair, to: coordinatePair, duration: z.number().min(0.1).max(5).default(0.4) }),
   simulator_scroll: z.object({ ...actionOptions, target: computerTargetSchema.optional(), direction: z.enum(["up", "down", "left", "right"]), distance: z.number().min(0.1).max(1).default(0.6) }),
