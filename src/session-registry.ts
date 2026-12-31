@@ -45,6 +45,15 @@ const alive = (pid: number) => {
   catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
 };
 
+function aliveCache() {
+  const seen = new Map<number, boolean>();
+  return (pid: number) => {
+    let live = seen.get(pid);
+    if (live === undefined) { live = alive(pid); seen.set(pid, live); }
+    return live;
+  };
+}
+
 const uuid = /^[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}$/i;
 let bootIdentity: Promise<string> | undefined;
 /** macOS changes this UUID on reboot, independently of wall-clock adjustments. */
@@ -74,7 +83,7 @@ export class SessionRegistry {
 
   private get file() { return join(this.directory, 'sessions.json'); }
 
-  private async read(): Promise<RegistryState> {
+  private async read(isAlive = aliveCache()): Promise<RegistryState> {
     let state: Partial<RegistryState>;
     try { state = registrySchema.parse(JSON.parse(await readFile(this.file, 'utf8'))); }
     catch (error) {
@@ -87,10 +96,10 @@ export class SessionRegistry {
     const sessions: Record<string, SharedSession> = {};
     for (const [key, session] of Object.entries(sameBoot ? state.sessions ?? {} : {})) {
       // A crashed server leaves its hold behind; the device stays usable by whoever joins next.
-      const holders = (session.holders ?? []).filter(holder => alive(holder.pid));
+      const holders = (session.holders ?? []).filter(holder => isAlive(holder.pid));
       sessions[key] = { ...session, holders };
     }
-    const previews = Object.fromEntries(Object.entries(sameBoot ? state.previews ?? {} : {}).filter(([, preview]) => alive(preview.pid)));
+    const previews = Object.fromEntries(Object.entries(sameBoot ? state.previews ?? {} : {}).filter(([, preview]) => isAlive(preview.pid)));
     // Preserve legacy/unknown metadata for older clients; current viewers never read global focus.
     return { ...state, boot: sameBoot ? state.boot! : boot, sessions, created: state.created ?? [], previews, creators: state.creators ?? {} };
   }
@@ -200,11 +209,22 @@ export class SessionRegistry {
     });
   }
 
-  /** Sessions other Sim Stage servers hold, such as another chat or window. */
-  async elsewhere(): Promise<SharedSession[]> {
-    return Object.values((await this.read()).sessions)
+  private elsewhereFrom(state: RegistryState): SharedSession[] {
+    return Object.values(state.sessions)
       .map(session => ({ ...session, holders: session.holders.filter(holder => holder.instance ? holder.instance.id !== this.instance.id : holder.pid !== this.pid) }))
       .filter(session => session.holders.length);
+  }
+
+  private ownershipFrom(state: RegistryState, isAlive: (pid: number) => boolean): Record<string, { owner?: InstanceIdentity; owned: boolean; abandoned: boolean }> {
+    return Object.fromEntries(state.created.map(id => {
+      const owner = state.creators[id];
+      return [id, { ...(owner ? { owner: owner.instance } : {}), owned: owner?.instance.id === this.instance.id, abandoned: !owner || owner.boot !== state.boot || !isAlive(owner.pid) }];
+    }));
+  }
+
+  /** Sessions other Sim Stage servers hold, such as another chat or window. */
+  async elsewhere(): Promise<SharedSession[]> {
+    return this.elsewhereFrom(await this.read());
   }
 
   async markCreated(deviceId: string): Promise<void> {
@@ -224,11 +244,15 @@ export class SessionRegistry {
   }
 
   async creationOwnership(): Promise<Record<string, { owner?: InstanceIdentity; owned: boolean; abandoned: boolean }>> {
-    const state = await this.read();
-    return Object.fromEntries(state.created.map(id => {
-      const owner = state.creators[id];
-      return [id, { ...(owner ? { owner: owner.instance } : {}), owned: owner?.instance.id === this.instance.id, abandoned: !owner || owner.boot !== state.boot || !alive(owner.pid) }];
-    }));
+    const isAlive = aliveCache();
+    return this.ownershipFrom(await this.read(isAlive), isAlive);
+  }
+
+  /** Reads creation ownership and remote session holders from one validated snapshot. */
+  async statusSnapshot(): Promise<{ creationOwnership: Record<string, { owner?: InstanceIdentity; owned: boolean; abandoned: boolean }>; elsewhere: SharedSession[] }> {
+    const isAlive = aliveCache();
+    const state = await this.read(isAlive);
+    return { creationOwnership: this.ownershipFrom(state, isAlive), elsewhere: this.elsewhereFrom(state) };
   }
 
   /** Called inside the device lifecycle lock, before any native cleanup. */
