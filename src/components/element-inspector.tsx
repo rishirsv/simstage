@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from "react";
+import { memo, useLayoutEffect, useMemo, useRef } from "react";
 import { Crosshair, MousePointer2, RefreshCw, Search, X } from "lucide-react";
 import { Button } from "./ui/button.js";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "./ui/input-group.js";
@@ -9,6 +9,28 @@ import { refreshCapture, setAccessibility, type ViewerState } from "../viewer-co
 
 const name = (item: ScreenElement) => item.label || item.placeholder || item.identifier || item.role;
 
+const ElementRow = memo(function ElementRow({ item, selected, onSelect, onHover }: {
+  item: ScreenElement; selected: boolean; onSelect: (element?: ScreenElement) => void; onHover: (element?: ScreenElement) => void;
+}) {
+  return <button type="button" className="element-row" data-element-ref={item.ref} aria-pressed={selected}
+    onClick={() => { onSelect(item); onHover(undefined); }} onMouseEnter={() => onHover(item)} onMouseLeave={() => onHover(undefined)} onFocus={() => onHover(item)} onBlur={() => onHover(undefined)}>
+    <span className="ref-badge">{item.ref}</span>
+    <span className="element-copy"><span className="element-label" dir="auto">{name(item)}</span>
+      <span className="element-meta">{item.role}{item.disabled ? " · disabled" : ""}{item.selected ? " · selected" : ""}{item.value ? ` · ${item.value}` : ""}</span>
+    </span>
+  </button>;
+});
+
+const ElementList = memo(function ElementList({ filtered, selectedRef, mappingReady, liveEnabled, hasFilter, onSelect, onHover }: {
+  filtered: ScreenElement[]; selectedRef?: string; mappingReady: boolean; liveEnabled: boolean; hasFilter: boolean;
+  onSelect: (element?: ScreenElement) => void; onHover: (element?: ScreenElement) => void;
+}) {
+  return <div className="element-list" aria-label="Screen elements" aria-busy={!mappingReady && liveEnabled}>
+    {!mappingReady || !filtered.length ? <p className="pane-empty">{!liveEnabled ? "Paused" : !mappingReady ? "Reading the screen…" : hasFilter ? "No matching elements" : "No elements on this screen"}</p>
+      : filtered.map(item => <ElementRow key={item.ref} item={item} selected={selectedRef === item.ref} onSelect={onSelect} onHover={onHover} />)}
+  </div>;
+});
+
 export function ElementInspector({ state, elements, selected, query, inspecting, onQuery, onSelect, onHover, onInspect, mappingReady }: {
   state: ViewerState; elements: ScreenElement[]; selected?: ScreenElement; query: string; inspecting: boolean;
   onQuery: (value: string) => void; onSelect: (element?: ScreenElement) => void; onHover: (element?: ScreenElement) => void; onInspect: (value: boolean) => void; mappingReady: boolean;
@@ -16,7 +38,9 @@ export function ElementInspector({ state, elements, selected, query, inspecting,
   const enabled = state.session?.accessibilityEnabled;
   const disabled = !state.liveEnabled || state.busy || state.ended;
   const filter = query.trim().toLocaleLowerCase();
-  const filtered = filter ? elements.filter(item => [item.ref, item.label, item.identifier, item.role, item.value, item.placeholder].some(value => value?.toLocaleLowerCase().includes(filter))) : elements;
+  const filtered = useMemo(() => filter ? elements.filter(item =>
+    [item.ref, item.label, item.identifier, item.role, item.value, item.placeholder].some(value => value?.toLocaleLowerCase().includes(filter)),
+  ) : elements, [elements, filter]);
   const observed = state.capture && new Date(state.capture.capturedAt).toLocaleTimeString();
   const detail = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -34,16 +58,7 @@ export function ElementInspector({ state, elements, selected, query, inspecting,
       <Toggle id="inspect" size="sm" pressed={inspecting} disabled={disabled || !mappingReady} onPressedChange={onInspect} title="Pick an element on the screen" aria-label="Pick an element on the screen"><Crosshair /></Toggle>
       <Button id="capture" variant="ghost" size="icon-sm" disabled={disabled} onClick={() => void refreshCapture()} title="Read the screen again" aria-label="Read the screen again"><RefreshCw /></Button>
     </div>
-    <div className="element-list" aria-label="Screen elements" aria-busy={!mappingReady && state.liveEnabled}>
-      {!mappingReady || !filtered.length ? <p className="pane-empty">{!state.liveEnabled ? "Paused" : !mappingReady ? "Reading the screen…" : filter ? "No matching elements" : "No elements on this screen"}</p>
-        : filtered.map(item => <button type="button" key={item.ref} className="element-row" data-element-ref={item.ref} aria-pressed={selected?.ref === item.ref}
-          onClick={() => { onSelect(item); onHover(undefined); }} onMouseEnter={() => onHover(item)} onMouseLeave={() => onHover(undefined)} onFocus={() => onHover(item)} onBlur={() => onHover(undefined)}>
-          <span className="ref-badge">{item.ref}</span>
-          <span className="element-copy"><span className="element-label" dir="auto">{name(item)}</span>
-            <span className="element-meta">{item.role}{item.disabled ? " · disabled" : ""}{item.selected ? " · selected" : ""}{item.value ? ` · ${item.value}` : ""}</span>
-          </span>
-        </button>)}
-    </div>
+    <ElementList filtered={filtered} selectedRef={selected?.ref} mappingReady={mappingReady} liveEnabled={state.liveEnabled} hasFilter={Boolean(filter)} onSelect={onSelect} onHover={onHover} />
     {selected && mappingReady && <div className="element-detail" ref={detail}>
       <div className="element-detail-heading">
         <span className="ref-badge">{selected.ref}</span>
