@@ -6,8 +6,19 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const destination = "packages/sim-stage-mcp/dist";
 await mkdir(new URL(`../${destination}/`, import.meta.url), { recursive: true });
 
-const compilation = spawnSync("xcrun", ["clang", "-arch", "arm64", "-fobjc-arc", "-fblocks", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-mmacosx-version-min=14.0", "native/SimulatorStream.m", "-o", `${destination}/simulator-stream`, "-framework", "Foundation", "-framework", "CoreImage", "-framework", "CoreVideo", "-framework", "CoreMedia", "-framework", "CoreGraphics", "-framework", "VideoToolbox", "-framework", "IOSurface", "-framework", "ImageIO"], { cwd: root, stdio: "inherit" });
-if (compilation.status !== 0) throw new Error("Native simulator stream compilation failed.");
+function build(name, source, target, frameworks) {
+  const file = `${destination}/${name}`;
+  const compilation = spawnSync("xcrun", [
+    ...target, "-fobjc-arc", "-fblocks", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", source, "-o", file,
+    ...frameworks.flatMap(framework => ["-framework", framework]),
+  ], { cwd: root, stdio: "inherit" });
+  if (compilation.status !== 0) throw new Error(`Failed to compile ${name}.`, { cause: compilation.error });
 
-const signing = spawnSync("codesign", ["--force", "--sign", "-", `${destination}/simulator-stream`], { cwd: root, stdio: "inherit" });
-if (signing.status !== 0) throw new Error("Native simulator stream signing failed.");
+  const signing = spawnSync("codesign", ["--force", "--sign", "-", file], { cwd: root, stdio: "inherit" });
+  if (signing.status !== 0) throw new Error(`Failed to sign ${name}.`, { cause: signing.error });
+}
+
+build("simulator-stream", "native/SimulatorStream.m", ["clang", "-arch", "arm64", "-mmacosx-version-min=14.0"],
+  ["Foundation", "CoreImage", "CoreVideo", "CoreMedia", "CoreGraphics", "VideoToolbox", "IOSurface", "ImageIO"]);
+build("simulator-touch", "native/SimulatorTouch.m", ["--sdk", "iphonesimulator", "clang", "-target", "arm64-apple-ios17.0-simulator"],
+  ["Foundation", "IOKit"]);

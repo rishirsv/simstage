@@ -69,11 +69,13 @@ try {
     cwd: resolve(directory, configuration.cwd),
     additionalTools: extension.review.test_cases.positive.flatMap(testCase => testCase.tools_triggered.split(", ")),
   });
-  for (const file of ["server.js", "app.js", "app.css", "simulator-stream", "THIRD_PARTY_NOTICES.txt", "LICENSE", "NOTICE"]) {
+  for (const file of ["server.js", "app.js", "app.css", "simulator-stream", "simulator-touch", "THIRD_PARTY_NOTICES.txt", "LICENSE", "NOTICE"]) {
     assert.deepEqual(await readFile(join(directory, "dist", file)), await readFile(join(root, "packages", "sim-stage-mcp", "dist", file)));
   }
-  execFileSync("codesign", ["--verify", "--strict", join(directory, "dist", "simulator-stream")]);
-  console.log(`Verified sim-stage-${version}.zip: portable manifest, review metadata, isolated MCP, viewer and signed native helper. Local MCP submission support remains unconfirmed.`);
+  for (const helper of ["simulator-stream", "simulator-touch"]) {
+    execFileSync("codesign", ["--verify", "--strict", join(directory, "dist", helper)]);
+  }
+  console.log(`Verified sim-stage-${version}.zip: portable manifest, review metadata, isolated MCP, viewer and signed native helpers. Local MCP submission support remains unconfirmed.`);
 } finally {
   await rm(directory, { recursive: true, force: true });
 }

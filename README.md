@@ -10,7 +10,7 @@ View and control an Apple simulator beside a Codex chat. You and the agent share
 - Xcode open with **Settings → Intelligence → Model Context Protocol** enabled.
 - A desktop host with local stdio MCP and MCP Apps support. Installation is unavailable on web and mobile.
 
-Physical-device interaction requires pairing and Apple eligibility and remains unverified. Live video is simulator-only. It uses HEVC or H.264 when the viewer supports WebCodecs and falls back to screenshots otherwise. The native helper targets macOS 14 or later. Development checks run on macOS 27 and Xcode 27.
+Physical-device interaction requires pairing and Apple eligibility and remains unverified. Live video is simulator-only. It uses HEVC or H.264 when the viewer supports WebCodecs and falls back to screenshots otherwise. The native host targets macOS 14 or later. On iOS 27 and later, a helper runs inside the selected simulator while streaming to send touches through its primary display's active touchscreen. It does not install an app. Development checks run on macOS 27 and Xcode 27.
 
 ## Install
 
@@ -99,12 +99,15 @@ Use Node 24+ and Playwright Chromium (`node node_modules/playwright-core/cli.js 
 
 ```sh
 bash scripts/install-probe.sh "$UDID" "$URL"
+node scripts/check-live-input.mjs --url "$URL" --device "$UDID"
 node scripts/check-viewer.mjs --url "$URL" --device "$UDID"
 node scripts/measure-viewer.mjs --url "$URL" --device "$UDID" --out artifacts/direct.json
 node scripts/measure-viewer.mjs --url "$URL" --device "$UDID" --relay --out artifacts/relay.json
 ```
 
-The checks drive a real app, change and restore appearance, and inject delayed and rejected input replies. Use `--only pause,keyboard` for selected checks. Both scripts accept `--relay` to exercise MCP video transport in the preview. Verify host permissions and downloads separately in the embedded viewer.
+Run `check-live-input` with Probe in portrait. It verifies an Xcode tap and then checks the app's actual response to a tap, split drag and two-finger touch through each codec. It requires no browser.
+
+The viewer checks drive a real app, change and restore appearance, and inject delayed and rejected input replies. Use `--only pause,keyboard` for selected checks. Both viewer scripts accept `--relay` to exercise MCP video transport in the preview. Verify host permissions and downloads separately in the embedded viewer.
 
 For matched runs, keep the device, browser, transport, codec and `--edge` size fixed across builds. When switching builds, disconnect the previous preview first. To measure the same device through a second preview, pass its URL to `--url` and the creating preview's URL to `--owner`. Use a new output path each time. Defaults are HEVC, 1024 pixels on the long edge, 60 taps, 20 seconds each of idle and animated video and three recovery trials. Use `--h264` for H.264 and `--seconds 1800` for 30 minutes per phase.
 

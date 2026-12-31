@@ -14,6 +14,8 @@
 #import <unistd.h>
 #import <fcntl.h>
 #import <errno.h>
+#import <sys/socket.h>
+#import "TouchSample.h"
 
 static volatile sig_atomic_t stopping = 0;
 static int exitCode = 0;
@@ -93,6 +95,14 @@ typedef IndigoMessage *(*IndigoMouseFunction)(CGPoint *first, CGPoint *second, u
 typedef IndigoMessage *(*IndigoHIDFunction)(uint32_t target, uint32_t page, uint32_t usage, uint32_t operation);
 static const uint32_t IndigoDigitizerTarget = 0x32;
 
+// A single sample is in flight. Losing its reply is an uncertain delivery,
+// so close this route instead of trying another input method.
+static BOOL touchReply(int fd, char expected) {
+    struct pollfd reader = {fd, POLLIN, 0};
+    char reply;
+    return poll(&reader, 1, 1000) > 0 && read(fd, &reply, 1) == 1 && reply == expected;
+}
+
 typedef struct { uint64_t submitted; uint64_t id; uint64_t capturedAtUnixMs; } CapturedFrame;
 
 @class SimulatorStream;
@@ -140,6 +150,7 @@ static void compressedFrame(void *context, void *sourceContext, OSStatus status,
     // Live input state; owned by `inputQueue`.
     dispatch_queue_t inputQueue;
     id hidClient;
+    NSFileHandle *touchSocket;
     IndigoMouseFunction mouseMessage;
     IndigoHIDFunction hidMessage;
     BOOL touching;
@@ -249,7 +260,44 @@ static BOOL observeOnly = NO;
         hidClient = ((id(*)(id, SEL, id, NSError **))objc_msgSend)([clientClass alloc], sel_registerName("initWithDevice:error:"), device, &error);
         if (!hidClient) message = error.localizedDescription ?: @"Cannot connect simulator touch input.";
     }
-    diagnostic(message ? @{@"event": @"input", @"available": @NO, @"message": message} : @{@"event": @"input", @"available": @YES});
+    // Start the guest alongside the encoder, ahead of the first input command.
+    dispatch_async(inputQueue, ^{
+        NSString *error = message;
+        @try {
+            id runtime = objectMessage(self->device, "runtime");
+            if (!error && [objectMessage(runtime, "platformIdentifier") isEqual:@"com.apple.platform.iphonesimulator"] &&
+                [objectMessage(runtime, "versionString") integerValue] >= 27)
+                error = [self connectTouchscreen];
+        } @catch (NSException *exception) {
+            error = exception.reason ?: @"Cannot connect simulator touch input.";
+        }
+        if (error) self->hidClient = nil;
+        diagnostic(error ? @{@"event": @"input", @"available": @NO, @"message": error} : @{@"event": @"input", @"available": @YES});
+    });
+}
+
+- (NSString *)connectTouchscreen {
+    id properties = objectMessage(screen, "screenProperties");
+    SEL spawn = sel_registerName("spawnWithPath:options:terminationQueue:terminationHandler:error:");
+    if (![properties respondsToSelector:sel_registerName("uniqueId")] || ![device respondsToSelector:spawn])
+        return @"Xcode did not expose the simulator touchscreen.";
+    NSString *display = objectMessage(properties, "uniqueId");
+    if (![display isKindOfClass:NSString.class] || !display.length) return @"The simulator screen has no identifier.";
+    NSString *path = [NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"simulator-touch"];
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return @"Unable to open the simulator touch connection.";
+    NSFileHandle *socket = [[NSFileHandle alloc] initWithFileDescriptor:pair[0] closeOnDealloc:YES];
+    NSError *error = nil;
+    pid_t pid;
+    @try {
+        NSDictionary *options = @{@"arguments": @[path, display], @"stdin": @(pair[1]), @"stdout": @(pair[1])};
+        pid = ((pid_t(*)(id, SEL, id, id, dispatch_queue_t, id, NSError **))objc_msgSend)(
+            device, spawn, path, options, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), nil, &error);
+    } @finally { close(pair[1]); }
+    if (pid <= 0) return error.localizedDescription ?: @"Unable to start simulator touch input.";
+    if (!touchReply(socket.fileDescriptor, 'R')) return @"The selected simulator screen has no active touchscreen.";
+    touchSocket = socket;
+    return nil;
 }
 
 - (void)receiveProperties:(id)properties {
@@ -489,6 +537,20 @@ static BOOL observeOnly = NO;
 - (BOOL)sendContactDown:(BOOL)down paired:(BOOL)two {
     CGSize size = CGSizeMake(atomic_load(&surfaceWidth), atomic_load(&surfaceHeight));
     if (!hidClient || !size.width || !size.height) return NO;
+    if (touchSocket) {
+        TouchSample sample = { .points = {touchPoint, secondPoint}, .contacts = down ? (two ? 2 : 1) : 0 };
+        int fd = touchSocket.fileDescriptor;
+        if (write(fd, &sample, sizeof(sample)) != sizeof(sample) || !touchReply(fd, 'A')) {
+            // EOF also tells the simulator process to release its last contact.
+            shutdown(fd, SHUT_RDWR);
+            touching = paired = NO;
+            fail(@"Simulator touch connection lost. Check the screen before trying again.");
+            return NO;
+        }
+        touching = down;
+        paired = down && two;
+        return YES;
+    }
     CGPoint first = CGPointMake(touchPoint.x * size.width, touchPoint.y * size.height);
     CGPoint second = CGPointMake(secondPoint.x * size.width, secondPoint.y * size.height);
     if (down && !touching) {
@@ -704,6 +766,7 @@ static BOOL observeOnly = NO;
         [self cancelTap];
         [self releaseContact];
         self->touching = NO;
+        self->touchSocket = nil;
         self->hidClient = nil;
     });
     if (queue) dispatch_sync(queue, ^{
