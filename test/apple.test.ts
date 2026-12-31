@@ -1567,3 +1567,43 @@ for (const staleFinishesFirst of [true, false]) test(`creation bypasses pending 
   if (!staleFinishesFirst) { queries[0]!(simulatorList); await oldStatus; }
   assert.ok((Reflect.get(f.hub, 'knownSimulatorIds') as Set<string>).has(created), 'late old results must not overwrite fresh identities');
 });
+
+test('status reports mixed live/dead holders and creators and degrades gracefully on unreadable registry', async t => {
+  const f = await fixture(t);
+  const registryDir = join(f.directory, 'registry');
+  const other = new SessionRegistry(registryDir, process.ppid, { label: 'Other Live' });
+  const dead = new SessionRegistry(registryDir, crashedPid, { label: 'Crashed' });
+  const abandonedId = 'sim-abandoned';
+  f.setCommandHook(async args => {
+    if (args[0] === 'simctl' && args[1] === 'list') {
+      return JSON.stringify({ devices: { 'com.apple.CoreSimulator.SimRuntime.iOS-27-2': [
+        simulator,
+        { ...simulator, udid: abandonedId, name: 'Old iPhone' },
+      ] } });
+    }
+    return undefined;
+  });
+  await f.registry.markCreated('sim-1');
+  await dead.markCreated(abandonedId);
+  await other.hold({ key: 'Sim Stage 01020304', deviceId: 'sim-1', deviceName: 'iPhone' }, 'live-other');
+  await dead.hold({ key: 'Sim Stage 01020304', deviceId: 'sim-1', deviceName: 'iPhone' }, 'dead-other');
+  await dead.hold({ key: 'Sim Stage DEADBEEF', deviceId: abandonedId, deviceName: 'Old iPhone' }, 'dead-only');
+
+  const state = await f.hub.status();
+  assert.deepEqual(state.warnings, []);
+  const owned = state.devices.find(device => device.id === 'sim-1');
+  const abandoned = state.devices.find(device => device.id === abandonedId);
+  assert.equal(owned?.ownedByInstance, true);
+  assert.equal(owned?.abandoned, false);
+  assert.equal(abandoned?.createdByHub, true);
+  assert.equal(abandoned?.ownedByInstance, false);
+  assert.equal(abandoned?.abandoned, true);
+  assert.deepEqual(state.elsewhere, [{ deviceId: 'sim-1', deviceName: 'iPhone', holders: 1, owners: [other.instance] }]);
+
+  await writeFile(join(registryDir, 'sessions.json'), 'corrupt JSON');
+  const degraded = await f.hub.status();
+  assert.equal(degraded.devices.length, 3);
+  assert.equal(degraded.devices.find(device => device.id === 'sim-1')?.createdByHub, undefined);
+  assert.deepEqual(degraded.elsewhere, []);
+  assert.ok(degraded.warnings.some(warning => warning.includes('Simulator ownership records could not be read')));
+});

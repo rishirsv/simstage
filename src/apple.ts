@@ -605,7 +605,7 @@ export class AppleHub {
     return this.physicalDiscovery ??= this.deviceJson(['list', 'devices']).then(physicalDevices).finally(() => { this.physicalDiscovery = undefined; });
   }
 
-  private async deviceList(selectedId?: string) {
+  private async deviceList(selectedId?: string, creationOwnership = this.registry.creationOwnership()) {
     const simulatorQuery = this.discoverSimulators();
     const physicalQuery = selectedId && this.knownSimulatorIds.has(selectedId)
       ? simulatorQuery.then(({ devices }) => devices.some(device => device.id === selectedId) ? [] : this.discoverPhysical(), () => this.discoverPhysical())
@@ -613,7 +613,7 @@ export class AppleHub {
     const [simulators, physical, created] = await Promise.allSettled([
       simulatorQuery,
       physicalQuery,
-      this.registry.creationOwnership(),
+      creationOwnership,
     ]);
     const devices: Device[] = [];
     const warnings: string[] = [];
@@ -630,9 +630,10 @@ export class AppleHub {
   }
 
   async status(): Promise<HubState> {
+    const snapshot = this.registry.statusSnapshot();
     const [discovered, elsewhere] = await Promise.all([
-      this.deviceList(),
-      this.registry.elsewhere().catch(() => []),
+      this.deviceList(undefined, snapshot.then(state => state.creationOwnership)),
+      snapshot.then(state => state.elsewhere).catch(() => []),
     ]);
     return {
       ...discovered,
