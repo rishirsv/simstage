@@ -37,7 +37,7 @@
   --icon-opacity-hover: .8;
   --radius-pill: 999px;
   --shadow-menu: 0 0 0 1px rgb(0 0 0 / .025), 0 8px 20px rgb(0 0 0 / .075);
-  --shadow-screen: 0 8px 20px rgb(0 0 0 / .075);
+  --shadow-screen: 0 0 0 .5px var(--border), 0 4px 8px -2px rgb(0 0 0 / .1);
   --font-ui: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif);
   --font-code: var(--font-mono, ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace);
   /* Host overlays such as ChatGPT's floating composer; set from host context. */
@@ -70,7 +70,7 @@
   --icon-opacity: .66;
   --icon-opacity-hover: .86;
   --shadow-menu: inset 1px 1px 0 rgb(255 255 255 / .1), inset -1px -1px 0 rgb(255 255 255 / .075), 0 5px 15px rgb(0 0 0 / .1);
-  --shadow-screen: 0 10px 15px rgb(0 0 0 / .3);
+  --shadow-screen: 0 0 0 .5px var(--border), 0 4px 8px -2px rgb(0 0 0 / .3);
 }
 @theme inline {
   --color-background: var(--background);
@@ -216,6 +216,12 @@ h1, h2, h3, p { margin: 0; }
 /* Keyboard focus is shown beside the device name, outside the pixels under test. */
 .screen-frame:focus { outline: none; }
 .screen-frame[data-orientation="landscape"] { --screen-radius: 6.2% / 13.4%; }
+/* Smooth the transition into the straight edges while keeping the same
+   visible area as the circular fallback. */
+@supports (corner-shape: superellipse(1.4)) {
+  .screen-frame[data-form="phone"] { corner-shape: superellipse(1.4); --screen-radius: 16.5% / 7.58%; }
+  .screen-frame[data-form="phone"][data-orientation="landscape"] { --screen-radius: 7.58% / 16.5%; }
+}
 .screen-frame[data-form="tablet"] { --screen-radius: 2% / 1.5%; }
 .screen-frame[data-form="tablet"][data-orientation="landscape"] { --screen-radius: 1.5% / 2%; }
 .screen-frame[data-form="watch"] { --screen-radius: 22% / 18%; }

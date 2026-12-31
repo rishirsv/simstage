@@ -1,7 +1,24 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { useViewport } from "../src/components/viewport.js";
+import { getSnapshot } from "../src/viewer-controller.js";
 import { screenToDevicePoint, screenElementRect, elementAtPoint, physicalScale } from "../src/screen-mapping.js";
 import type { ScreenElement } from "../src/elements.js";
+
+test("the fitted viewport keeps the corners of 16:9 phones visible in either orientation", () => {
+  const device = { id: "sim", name: "Renamed phone", kind: "simulator", family: "phone", platform: "iOS", runtime: "iOS 27", state: "Booted", available: true } as const;
+  const session = { id: "view", device, accessibilityEnabled: true };
+  function Frame(videoDimensions: { width: number; height: number }) {
+    const { style } = useViewport({ ...getSnapshot(), session, videoDimensions });
+    return createElement("div", { style });
+  }
+  const render = (width: number, height: number) => renderToStaticMarkup(createElement(Frame, { width, height }));
+  assert.match(render(750, 1334), /--screen-radius:0px/);
+  assert.match(render(640, 360), /--screen-radius:0px/);
+  assert.doesNotMatch(render(1206, 2622), /--screen-radius:0px/);
+});
 
 test("Physical size identifies equal-resolution displays despite a menu bar and negative origin", () => {
   const screen = { width: 1440, height: 900, dpr: 2 };
