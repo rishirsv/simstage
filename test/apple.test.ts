@@ -6,6 +6,7 @@ import test, { type TestContext } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { AppleHub, SessionExpiredError, appleToolData, resolveSimulatorType, scrollFromPoint, scrollGesture, scrollRegion, appearanceSettings, imageInfo, jpegDimensions, keyboardCommand, logicalDimensions, physicalDevices, pngDimensions, simulatorDevices, type AppleBoundary } from '../src/apple.js';
 import { actionSchema } from '../src/shared.js';
+import { DeviceOperations } from '../src/device-ops.js';
 import { callHubTool } from '../src/mcp.js';
 import { SessionRegistry } from '../src/session-registry.js';
 import { GestureUnavailableError, SimulatorVideo, type VideoBatch } from '../src/video.js';
@@ -613,6 +614,9 @@ test('simulator-only operations reject physical sessions before capture or input
   const commands = f.commands.length;
   await assert.rejects(f.hub.capture(session.id, { simulatorOnly: true }), /require a simulator session/);
   await assert.rejects(f.hub.action(session.id, { type: 'pressKey', key: 'Home' }, { simulatorOnly: true }), /require a simulator session/);
+  await assert.rejects(f.hub.action(session.id, { type: 'launchApp', name: 'Safari' }, { snapshot: 1 }), /iOS simulator/);
+  await assert.rejects(f.hub.action(session.id, { type: 'openURL', url: 'reader://articles/42' }, { snapshot: 1 }), /iOS simulator/);
+  assert.equal((await callHubTool(f.hub, 'simulator_apps', { sessionId: session.id })).isError, true);
   await assert.rejects(f.hub.settings(session.id, { appearance: 'dark' }, { simulatorOnly: true }), /require a simulator session/);
   assert.equal(f.calls.length, calls);
   assert.equal(f.commands.length, commands);
@@ -947,8 +951,8 @@ const inUse = (key: string) => ({ isError: true, content: [{ type: 'text', text:
 /** Above macOS's process ID limit, so never a live process. */
 const crashedPid = 999_999;
 
-async function presentationFixture(t: TestContext) {
-  const f = await fixture(t);
+async function presentationFixture(t: TestContext, video?: SimulatorVideo) {
+  const f = await fixture(t, 60_000, video);
   const id = crypto.randomUUID();
   const guest = { slow: false, failWrite: false, beforeRead: async () => {} };
   f.setCommandHook(async args => {
@@ -966,6 +970,108 @@ async function presentationFixture(t: TestContext) {
   const session = await f.hub.connect(id);
   return { f, guest, session, id };
 }
+
+test('simulator app lookup filters names and IDs but launch requires a unique exact name', async t => {
+  const { f, session, id } = await presentationFixture(t);
+  const apps = [
+    { name: 'Notes', id: 'com.example.notes', user: true },
+    { name: 'NOTES', id: 'com.system.notes', user: false },
+    { name: 'Reader', id: 'dev.example.books', user: true },
+    { name: 'Unsafe', id: '--console', user: true },
+  ];
+  Reflect.set(f.hub, 'deviceOps', new DeviceOperations(async (device, operation) => {
+    assert.equal(device, id);
+    assert.equal(operation, 'apps');
+    return { apps };
+  }));
+  const sessionId = session.id;
+  for (const query of ['READ', 'Books']) {
+    const result = await callHubTool(f.hub, 'simulator_apps', { sessionId, query });
+    assert.deepEqual(result.content, [{ type: 'text', text: '["Reader","dev.example.books"]' }]);
+  }
+  const open = (name: string) => callHubTool(f.hub, 'device_action', { sessionId, action: { type: 'launchApp', name }, settle: false, screenshot: 'never' });
+  for (const name of ['Read', 'Notes', 'Unsafe']) assert.equal((await open(name)).isError, true);
+  await writeFile(f.hierarchyPath, 'Application bundle identifier: dev.example.books\n' + portrait);
+  const state = (await open('reader'))._meta?.['sim-stage/data'] as { bundleId?: string };
+  assert.equal(state.bundleId, 'dev.example.books');
+  assert.deepEqual(f.commands.filter(args => args[1] === 'launch'), [['simctl', 'launch', id, 'dev.example.books']]);
+  assert.equal(f.calls.some(call => call.args.interactionCommand), false);
+});
+
+test('a disconnect during app discovery cancels the pending launch', async t => {
+  const { f, session } = await presentationFixture(t);
+  let closing: Promise<void> | undefined;
+  Reflect.set(f.hub, 'deviceOps', new DeviceOperations(async () => {
+    closing = f.hub.disconnect(session.id);
+    return { apps: [{ name: 'Reader', id: 'dev.example.books', user: true }] };
+  }));
+  await assert.rejects(f.hub.action(session.id, { type: 'launchApp', name: 'Reader' }), SessionExpiredError);
+  await closing;
+  assert.equal(f.commands.some(args => args[1] === 'launch'), false);
+});
+
+test('opening an app link returns a fresh observation and never replays uncertain input', async t => {
+  const { f, session, id } = await presentationFixture(t);
+  const action = { type: 'openURL', url: 'reader://articles/42' } as const;
+  f.setCommandHook(async args => {
+    if (args[1] === 'openurl') await writeFile(f.hierarchyPath, 'Application bundle identifier: dev.example.books\n' + portrait);
+    return undefined;
+  });
+  const result = await f.hub.action(session.id, action, { settle: false });
+  assert.equal(result.bundleId, 'dev.example.books');
+  assert.notEqual(result.snapshot, session.observation.snapshot);
+  const url = 'reader://articles/43?code=private-code';
+  f.setCommandHook(async args => { throw new Error('lost reply for ' + args.join(' ')); });
+  const unknown = await callHubTool(f.hub, 'device_action', { sessionId: session.id, action: { type: 'openURL', url } });
+  assert.equal(unknown.isError, true);
+  assert.doesNotMatch(JSON.stringify(unknown), /reader:\/\/|private-code/);
+  assert.deepEqual(f.commands.filter(args => args[1] === 'openurl'), [
+    ['simctl', 'openurl', id, action.url], ['simctl', 'openurl', id, url],
+  ]);
+});
+
+for (const { scenario, source, changeAt } of [
+  { scenario: 'a stale first read before the app changes', source: 'Application bundle identifier: com.apple.mobilesafari\n' + portrait, changeAt: 2 },
+  { scenario: 'immediate navigation within the same app', source: settingsHierarchy.replaceAll("label: 'General'", "label: 'Account'"), changeAt: 1 },
+  { scenario: 'a link to the current screen', source: settingsHierarchy, changeAt: 0 },
+]) test(`opening a link handles ${scenario} without replay`, async t => {
+  const { f, session } = await presentationFixture(t);
+  // Viewer navigation since connect can leave the session's snapshot behind.
+  await writeFile(f.hierarchyPath, source);
+  let reads = 0;
+  f.setToolHook(async (name, args) => {
+    if (name !== 'DeviceInteractionSynthesize' || !f.commands.some(command => command[1] === 'openurl')) return;
+    assert.equal(args.interactionCommand, '');
+    if (++reads === changeAt) await writeFile(f.hierarchyPath, settingsHierarchy);
+  });
+  const result = await f.hub.action(session.id, { type: 'openURL', url: 'App-prefs:root=General' }, { screenshot: 'never' });
+  assert.equal(result.bundleId, 'com.apple.Preferences');
+  assert.ok(result.elements?.some(element => element.label === 'General'));
+  assert.equal(result.settled, changeAt !== 0);
+  assert.equal(reads, changeAt || 2);
+  assert.equal(f.commands.filter(args => args[1] === 'openurl').length, 1);
+  if (!changeAt) {
+    await f.hub.capture(session.id, { background: true });
+    assert.equal(reads, 3, 'an unchanged screen must not be cached as settled');
+  }
+});
+
+test('a link with active video waits for motion to finish before accepting the first quiet screen', async t => {
+  const video = new SimulatorVideo();
+  const { f, session } = await presentationFixture(t, video);
+  const source = 'Application bundle identifier: com.apple.mobilesafari\n' + portrait;
+  await writeFile(f.hierarchyPath, source);
+  let waits = 0;
+  video.waitForIdle = async () => {
+    if (++waits === 1) return false;
+    await writeFile(f.hierarchyPath, settingsHierarchy);
+    return true;
+  };
+  const result = await f.hub.action(session.id, { type: 'openURL', url: 'App-prefs:root=General' }, { screenshot: 'never' });
+  assert.equal(result.bundleId, 'com.apple.Preferences');
+  assert.equal(result.settled, true);
+  assert.equal(f.commands.filter(args => args[1] === 'openurl').length, 1);
+});
 
 test('temporary controls require a single holder and restore before handing off a shared simulator', async t => {
   const { f, guest, session, id } = await presentationFixture(t);

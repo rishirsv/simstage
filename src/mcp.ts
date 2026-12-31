@@ -54,6 +54,7 @@ export const toolInputs = {
   device_stream_stop: z.object({ sessionId, streamId }),
   device_keyboard: z.object({ sessionId, streamId: streamId.optional(), input: keyboardInputSchema }),
   simulator_utilities: z.object({ sessionId, operation: deviceOperationSchema }),
+  simulator_apps: z.object({ sessionId, query: z.string().trim().min(1).max(255).optional() }),
   device_input: z.object({ sessionId, streamId: streamId.optional(), sequence: z.int().positive().optional(), events: z.array(liveInputSchema).min(1).max(64) }),
   device_action: z.object({ sessionId, snapshot: z.number().int().positive().optional().describe("Snapshot from the current observation; required for element refs."), action: actionSchema, settle: z.boolean().optional().describe("Wait for animations to finish before observing (default true)."), resolution, screenshot: screenshotOption }).refine(value => !("element" in value.action && value.action.element?.ref) || value.snapshot !== undefined, "Element refs require the snapshot from the current observation."),
   device_settings: z.object({ sessionId, resolution, screenshot: screenshotOption, settings: settingsSchema.refine(value => Object.values(value).some(item => item !== undefined), "Choose at least one setting.").optional() }),
@@ -251,6 +252,13 @@ export async function callHubTool(hub: Hub, name: string, args: unknown, signal?
         const { sessionId, operation } = toolInputs.simulator_utilities.parse(args);
         return { content: [], structuredContent: await hub.utilities(sessionId, operation) };
       }
+      case "simulator_apps": {
+        const { sessionId, query } = toolInputs.simulator_apps.parse(args);
+        const { apps } = await hub.utilities(sessionId, { type: "apps" });
+        const term = query?.toLowerCase();
+        const matches = apps!.filter(app => !term || app.name.toLowerCase().includes(term) || app.id.toLowerCase().includes(term));
+        return textResult(matches.map(app => JSON.stringify([app.name, app.id])).join("\n") || "No matching installed apps.", { apps: matches });
+      }
       case "device_input": {
         const input = toolInputs.device_input.parse(args);
         await hub.input(input.sessionId, input.events, input.streamId, input.sequence);
@@ -328,8 +336,9 @@ export function createHubServer(hub: Hub, assetRoot: URL): McpServer {
     { name: "device_stream_stop", title: "Stop simulator video", description: "Release an embedded viewer's native video relay and revoke its stream capability.", readOnly: false, destructive: true, appOnly: true },
     { name: "device_keyboard", title: "Simulator keyboard", description: "Deliver the viewer’s focused text, editing keys and explicit clipboard actions to a simulator.", readOnly: false, destructive: true, openWorld: true, appOnly: true },
     { name: "simulator_utilities", title: "Simulator controls", description: "Manage presentation, local imports and apps on the selected simulator.", readOnly: false, destructive: true, openWorld: true, appOnly: true },
+    { name: "simulator_apps", title: "Find installed apps", description: "List [name, bundle ID] pairs on an iOS simulator. Optional query matches either by substring. Launch with device_action.", readOnly: true },
     { name: "device_input", title: "Live simulator input", description: "Deliver the viewer's live touches and Home presses to a simulator with running video. Coordinates are fractions of the displayed video frame; timing between events is preserved.", readOnly: false, destructive: true, openWorld: true, appOnly: true },
-    { name: "device_action", title: "Control device", description: "Act on the device, then return the resulting element list (and a screenshot per the screenshot option) after animations settle. Prefer element targets over coordinates: {\"type\":\"tap\",\"element\":{\"ref\":\"e12\"}} or {\"element\":{\"label\":\"General\",\"role\":\"Button\"}}. Refs require the snapshot from the latest capture or action result; selectors are resolved against a fresh observation. Other actions: type (optionally into an element, which is tapped first), scroll (direction is where the content goes: \"down\" reveals content below; optionally within an element), swipe with coordinates, path (simulators only, 2–256 logical {x,y,dt} points with optional second:{x,y} throughout, first dt zero then milliseconds between points, up to 5 seconds), button (home, lock, volumeUp, volumeDown), orientation, launchApp by bundle ID, openSettings. Coordinates are logical points and match pixels in the default screenshot.", readOnly: false, destructive: true, openWorld: true },
+    { name: "device_action", title: "Control device", description: "Return the screen after acting. Use launchApp with bundleId or, on iOS simulators, an exact installed name. Open an authorized web or app link with openURL on iOS simulators. For touch, prefer a current ref with snapshot or a fresh label/identifier selector. Coordinates are logical points. Scroll down reveals content below. Paths are simulator-only with dt in milliseconds from the previous point.", readOnly: false, destructive: true, openWorld: true },
     { name: "device_settings", title: "Change device settings", description: "Change device appearance, Dynamic Type size, motion, transparency, or contrast through Apple's supported local tools. Settings persist on the selected device. Omit settings to refresh values changed outside Sim Stage. Returns the current screen and actual observed setting values when available.", readOnly: false, destructive: true },
     { name: "device_disconnect", title: "Disconnect device", description: "End the Apple interaction session and release its resources.", readOnly: false, destructive: true },
     { name: "simulator_get_state", title: "Observe simulator", description: "Simulator computer use: get the selected simulator's accessibility elements, logical point coordinates and snapshot, with a screenshot when the elements cannot describe the screen or screenshot is \"always\". Use element numbers or refs with this snapshot for input. Observations do not change the viewer's accessibility preference. Requires a device_connect session for a simulator.", readOnly: true },

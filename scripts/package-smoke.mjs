@@ -6,7 +6,7 @@ const requiredTools = [
   "open_sim_stage", "sim_stage_preferences", "sim_stage_status",
   "device_connect", "device_capture", "device_action", "device_settings", "device_disconnect",
   "device_frame", "device_stream", "device_stream_read", "device_stream_resize", "device_stream_stop",
-  "device_input", "device_keyboard", "simulator_utilities",
+  "device_input", "device_keyboard", "simulator_utilities", "simulator_apps",
   "simulator_get_state", "simulator_click", "simulator_create", "simulator_claim", "simulator_delete",
 ];
 

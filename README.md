@@ -25,6 +25,8 @@ codex plugin add sim-stage@sim-stage-dev --json
 
 Start a new Codex chat and ask “Open the Sim Stage widget.” The OpenAI MCP extension prefers inline display and supports fullscreen. Use the standalone preview as a fallback. To update, rerun `bun run dev:plugin` and the two `codex` commands, then start a new chat. Each development build gets a distinct version so the host can refresh its cached copy.
 
+Agents can navigate directly on an iOS simulator. Pass `sessionId` and an action such as `{"type":"launchApp","name":"Safari"}` or `{"type":"openURL","url":"sample://articles/42"}` to `device_action`. Check the returned screen. For a partial or duplicate name, use `simulator_apps` with an optional `query`, then launch by `bundleId`.
+
 Use current accessibility refs for input and request `screenshot: "always"` for visual checks. The [simulator skill](plugins/sim-stage/skills/drive-simulator/SKILL.md) covers selection, snapshots, settings and cleanup. Sim Stage does not build apps or generate SwiftUI previews.
 
 Use development apps and sample data. Screens, element text and tool arguments can reach the assistant. Sim Stage redacts secure accessibility values and blocks typing into observed secure fields. Screenshot and video pixels can still show sensitive data.

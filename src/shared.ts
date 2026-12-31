@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { testURL } from "./device-ops-shared.js";
 import { keyboardTextLimit } from "./keyboard-schema.js";
 import type { ScreenElement } from "./elements.js";
 
@@ -115,6 +116,7 @@ const coordinateTarget = (action: { x?: number; y?: number; element?: ElementTar
 export const minStreamDimension = 320;
 export const maxStreamDimension = 8192;
 
+export const bundleIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9.-]*$/).max(255);
 const pathPoint = z.object({ x: point, y: point });
 const pathPoints = z.array(pathPoint.extend({
   second: pathPoint.optional(),
@@ -136,7 +138,9 @@ export const actionSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("button"), button: z.enum(["home", "lock", "volumeUp", "volumeDown"]) }),
   z.object({ type: z.literal("orientation"), orientation: z.enum(["portrait", "landscapeLeft", "landscapeRight", "portraitUpsideDown"]) }),
   z.object({ type: z.literal("openSettings") }),
-  z.object({ type: z.literal("launchApp"), bundleId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9.-]*$/).max(255) }),
+  z.object({ type: z.literal("launchApp"), bundleId: bundleIdSchema.optional(), name: z.string().trim().min(1).max(255).optional() })
+    .refine(action => !!action.bundleId !== !!action.name, "Choose either bundleId or an exact installed app name."),
+  z.object({ type: z.literal("openURL"), url: testURL }),
 ]);
 export type DeviceAction = z.infer<typeof actionSchema>;
 

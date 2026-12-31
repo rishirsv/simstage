@@ -201,6 +201,10 @@ test("invalid or arbitrary device commands are rejected before calling Apple", a
     { sessionId: session.id, action: { type: "tap", x: -10, y: 20 } },
     { sessionId: session.id, action: { type: "tap", element: { ref: "button-3" } } },
     { sessionId: session.id, action: { type: "launchApp", bundleId: "com.apple.x; rm -rf" } },
+    { sessionId: session.id, action: { type: "launchApp", name: "Safari", bundleId: "dev.other" } },
+    { sessionId: session.id, action: { type: "launchApp", name: "  " } },
+    { sessionId: session.id, action: { type: "launchApp" } },
+    ...["file:///tmp/private", "javascript:alert(1)", "data:text/html,hello", "https://user:pass@example.com/"].map(url => ({ sessionId: session.id, action: { type: "openURL", url } })),
     { sessionId: "untrusted-secret-key", action: { type: "tap", x: 10, y: 20 } },
   ]) assert.equal((await callHubTool(hub, "device_action", args)).isError, true);
   assert.deepEqual(calls, []);
@@ -307,6 +311,10 @@ test("MCP discovery advertises native host entrypoints and opening accepts empty
     assert.equal((opening._meta?.ui as Record<string, unknown>).resourceUri, UI_URI);
     assert.equal(tools.some(tool => tool.name.startsWith("DeviceInteraction")), false);
     const streaming = tools.find(tool => tool.name === "device_frame")!;
+    const apps = tools.find(tool => tool.name === "simulator_apps")!;
+    assert.equal(apps.annotations?.readOnlyHint, true);
+    assert.deepEqual((apps._meta?.ui as Record<string, unknown>).visibility, ["app", "model"]);
+    assert.equal(tools.find(tool => tool.name === "device_action")!.annotations?.openWorldHint, true);
     assert.deepEqual((streaming._meta?.ui as Record<string, unknown>).visibility, ["app"]);
     assert.deepEqual((tools.find(tool => tool.name === "device_stream")!._meta?.ui as Record<string, unknown>).visibility, ["app"]);
     for (const name of ["device_stream_read", "device_stream_resize", "device_stream_stop", "device_input", "device_keyboard", "simulator_utilities"]) {
