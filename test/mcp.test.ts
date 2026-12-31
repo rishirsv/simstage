@@ -22,7 +22,7 @@ function fakeHub(): { hub: Hub; calls: unknown[] } {
     async deleteSimulator(id) { calls.push(["deleteSimulator", id]); return { ...created, id }; },
     async capture(id, options) { calls.push(["capture", id, options]); return frame(options?.accessibilityEnabled ?? true); },
     async frame(id) { calls.push(["frame", id]); return { ...frame(false), screenshot: { mimeType: "image/jpeg", data: "frame-base64", width: 644, height: 1400 } }; },
-    async stream(id, format = "h264", maxDimension) { calls.push(["stream", id, format, ...(maxDimension ? [maxDimension] : [])]); return { sessionId: id, url: "ws://127.0.0.1:5555/video/test", format, codec: format === "hevc" ? "hev1.1.6.L150.B0" : "avc1.42E01F", fps: 60 }; },
+    async stream(id, format = "h264", maxDimension) { calls.push(["stream", id, format, ...(maxDimension ? [maxDimension] : [])]); return { sessionId: id, streamId: "a".repeat(48), url: "ws://127.0.0.1:5555/video/test", format, codec: format === "hevc" ? "hev1.1.6.L150.B0" : "avc1.42E01F", fps: 60 }; },
     async streamRead(id, streamId) { calls.push(["streamRead", id, streamId]); return { sessionId: id, streamId, sequence: 0, frames: [{ id: 1, capturedAtUnixMs: 0, ageMs: 0, data: "encoded-video-frame" }], active: true }; },
     async streamStop(id, streamId) { calls.push(["streamStop", id, streamId]); },
     streamResize(id, streamId, size) { calls.push(["streamResize", id, streamId, size]); return true; },
@@ -158,6 +158,22 @@ test("embedded native video batches stay in app metadata and stop is scoped", as
   calls.length = 0;
   assert.equal((await callHubTool(hub, "device_stream_read", { sessionId: session.id, streamId: "invalid" })).isError, true);
   assert.deepEqual(calls, []);
+});
+
+test("an embedded viewer can open and read in one request without exposing video or leaking a failed stream", async () => {
+  const { hub, calls } = fakeHub();
+  const args = { sessionId: session.id, initialBatch: true };
+  const result = await callHubTool(hub, "device_stream", args);
+  const streamId = result.structuredContent?.streamId;
+  assert.deepEqual(calls, [["stream", session.id, "h264"], ["streamRead", session.id, streamId]]);
+  assert.match(JSON.stringify(result._meta?.["sim-stage/video"]), /encoded-video-frame/);
+  assert.doesNotMatch(JSON.stringify([result.content, result.structuredContent]), /encoded-video-frame/);
+
+  hub.streamRead = async () => { throw new Error("Encoder failed"); };
+  const failed = await callHubTool(hub, "device_stream", args);
+  assert.equal(failed.isError, true);
+  assert.deepEqual(failed.content, [{ type: "text", text: "Encoder failed" }]);
+  assert.deepEqual(calls.at(-1), ["streamStop", session.id, streamId]);
 });
 
 test("invalid or arbitrary device commands are rejected before calling Apple", async () => {

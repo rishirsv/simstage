@@ -48,7 +48,7 @@ export const toolInputs = {
   simulator_claim: z.object({ deviceId }),
   device_capture: z.object({ sessionId, background: z.boolean().optional(), accessibilityEnabled: z.boolean().optional(), updateAccessibilityPreference: z.boolean().optional().describe("Set false for a one-off capture without changing the viewer's accessibility preference."), resolution, screenshot: screenshotOption }),
   device_frame: z.object({ sessionId }),
-  device_stream: z.object({ sessionId, codec: z.enum(["hevc", "h264"]).default("h264"), maxDimension: dimension.optional().describe("Longest encoded edge in pixels, limited by simulator resolution.") }),
+  device_stream: z.object({ sessionId, codec: z.enum(["hevc", "h264"]).default("h264"), maxDimension: dimension.optional().describe("Longest encoded edge in pixels, limited by simulator resolution."), initialBatch: z.boolean().optional() }),
   device_stream_read: z.object({ sessionId, streamId, recover: z.boolean().optional() }),
   device_stream_resize: z.object({ sessionId, streamId, maxDimension: dimension }),
   device_stream_stop: z.object({ sessionId, streamId }),
@@ -206,7 +206,18 @@ export async function callHubTool(hub: Hub, name: string, args: unknown, signal?
       case "device_stream": {
         const input = toolInputs.device_stream.parse(args);
         const stream = await hub.stream(input.sessionId, input.codec, input.maxDimension);
-        return dataResult({ ...stream, resizable: true });
+        const descriptor = dataResult({ ...stream, resizable: true });
+        // Reading consumes the single-use ticket, so only an embedded viewer
+        // can opt in. WebSocket viewers still redeem their own ticket.
+        if (!input.initialBatch || !stream.streamId) return descriptor;
+        try {
+          const batch = await hub.streamRead(input.sessionId, stream.streamId);
+          return { ...descriptor, _meta: { "sim-stage/video": batch } };
+        } catch (error) {
+          // The caller never received a descriptor and cannot stop this relay.
+          if (!(error instanceof SessionExpiredError)) await hub.streamStop(input.sessionId, stream.streamId);
+          throw error;
+        }
       }
       case "device_stream_resize": {
         const input = toolInputs.device_stream_resize.parse(args);

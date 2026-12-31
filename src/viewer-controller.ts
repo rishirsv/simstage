@@ -430,13 +430,15 @@ export function decodeBase64(value: string) {
  * requests per MCP app at once, and live input must not queue behind video.
  * The server answers as soon as a frame exists, so a single read keeps up at 60 fps.
  */
-function videoTransport(stream: SimulatorStream): SimulatorVideoTransport {
+function videoTransport(stream: SimulatorStream, initial?: { result: ToolResult; started: number }): SimulatorVideoTransport {
   let stopped = false;
   let sequence = 0;
   return {
     async read(recover = false) {
-      const started = performance.now();
-      const result = await callTool("device_stream_read", { sessionId: stream.sessionId, streamId: stream.streamId, ...(recover ? { recover: true } : {}) });
+      // A bundled first read has the same sequence and age checks as later reads.
+      const started = initial?.started ?? performance.now();
+      const result = initial?.result ?? await callTool("device_stream_read", { sessionId: stream.sessionId, streamId: stream.streamId, ...(recover ? { recover: true } : {}) });
+      initial = undefined;
       if (stopped) return [];
       const batch = result._meta?.["sim-stage/video"] as { sessionId?: string; streamId?: string; sequence?: unknown; waitMs?: unknown; frames?: unknown; active?: boolean; activity?: unknown; focus?: DeviceFocus } | undefined;
       if (!batch || batch.sessionId !== stream.sessionId || batch.streamId !== stream.streamId || batch.active !== true || !Array.isArray(batch.frames) || !batch.frames.every(frame => typeof frame === "object" && frame !== null && Number.isInteger(frame.id) && Number.isFinite(frame.capturedAtUnixMs) && Number.isFinite(frame.ageMs) && typeof frame.data === "string")) throw new Error("Sim Stage returned an incomplete video batch.");
@@ -549,7 +551,8 @@ async function startVideo() {
     if (generation !== videoGeneration || session?.id !== current.id || !canStreamVideo()) return;
     const maxDimension = videoMaxDimension();
     videoRequestedDimension = maxDimension;
-    const result = await callTool("device_stream", { sessionId: current.id, codec: format, ...(maxDimension ? { maxDimension } : {}) });
+    const started = performance.now();
+    const result = await callTool("device_stream", { sessionId: current.id, codec: format, ...(maxDimension ? { maxDimension } : {}), ...(useVideoRelay && { initialBatch: true }) });
     const stream = result.structuredContent as unknown as SimulatorStream | undefined;
     if (generation !== videoGeneration || session?.id !== current.id || !canStreamVideo()) {
       if (stream?.sessionId === current.id && typeof stream.streamId === "string") stopVideoStream(stream);
@@ -560,7 +563,7 @@ async function startVideo() {
     // Embedded hosts block loopback WebSockets; video stays on the app's MCP bridge.
     if (useVideoRelay) {
       if (typeof stream.streamId !== "string" || !/^[a-f0-9]{48}$/.test(stream.streamId)) throw new Error("Sim Stage returned an incomplete video stream. Reload the updated plugin to reconnect.");
-      transport = videoTransport(stream);
+      transport = videoTransport(stream, result._meta?.["sim-stage/video"] !== undefined ? { result, started } : undefined);
     } else socketStream = stream;
     const startedAt = performance.now();
     let previousFrame = -Infinity;

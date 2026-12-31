@@ -543,6 +543,15 @@ test("a desynchronized canvas renders immediately, skips omitted frames and neve
       browser.paint();
       assert.equal(browser.draws.length, 1);
       assert.ok(events.includes("present"));
+      browser.socket().sendFrame(delta);
+      browser.socket().sendFrame(delta);
+      browser.decoder().callbacks.output(decoderFrame(2));
+      assert.equal(browser.draws.length, 1, "coalesce outputs while a newer frame is decoding");
+      const last = decoderFrame(3);
+      browser.decoder().callbacks.output(last);
+      assert.equal(browser.draws[1], last, "the last output of a burst submits without waiting for a refresh");
+      browser.paint();
+      assert.equal(browser.draws.length, 2, "the pending refresh cannot submit the frame twice");
     } finally { player.stop(); }
   }, { desynchronized: true });
 });

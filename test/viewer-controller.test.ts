@@ -197,7 +197,11 @@ for (const mode of ["websocket", "relay-preview", "relay-host", "hevc-capture-fa
   const tool = async (name: string, args: Record<string, unknown>) => {
     calls.push(name);
     if (name === "sim_stage_status") return { content: [], structuredContent: { devices: [current.device], sessions: [current], warnings: [] } };
-    if (name === "device_stream") { requestedCodecs.push(args.codec as string); return new Promise(resolve => { streams.push(resolve); }); }
+    if (name === "device_stream") {
+      assert.equal(args.initialBatch, relay ? true : undefined);
+      requestedCodecs.push(args.codec as string);
+      return new Promise(resolve => { streams.push(resolve); });
+    }
     if (name === "device_stream_read") return new Promise(resolve => { reads.push({ streamId: args.streamId as string, resolve }); });
     if (name === "device_stream_stop") { stops.push(args.streamId as string); return { content: [], structuredContent: { stopped: true } }; }
     if (name === "device_capture" && mode === "motion") {
@@ -260,7 +264,13 @@ for (const mode of ["websocket", "relay-preview", "relay-host", "hevc-capture-fa
     assert.ok(resolve, "a stream descriptor was requested");
     const streamId = (++streamNumber).toString(16).padStart(48, "0");
     const format = requestedCodecs.at(-1);
-    resolve({ content: [], structuredContent: { sessionId: current.id, streamId, url: "ws://127.0.0.1:1234/video/token", format, codec: format === "hevc" ? "hev1.1.6.L150.B0" : "avc1.42E01F", fps: 60 } });
+    // An encoder that needs more than one long poll returns an empty first
+    // batch. The relay-preview case exercises an older server without one.
+    if (host) served.set(streamId, 1);
+    resolve({
+      content: [], structuredContent: { sessionId: current.id, streamId, url: "ws://127.0.0.1:1234/video/token", format, codec: format === "hevc" ? "hev1.1.6.L150.B0" : "avc1.42E01F", fps: 60 },
+      ...(host && { _meta: { "sim-stage/video": { sessionId: current.id, streamId, sequence: 0, active: true, frames: [] } } }),
+    });
     currentStream = streamId;
     await flush();
     return streamId;
@@ -622,7 +632,10 @@ test("live video keeps one read pending and streams touches and Home without Xco
       }
       return result;
     }
-    if (name === "device_stream") return { content: [], structuredContent: { sessionId: current.id, streamId: "1".padStart(48, "0"), url: "ws://blocked", format: "h264", codec: "avc1.42E01F", fps: 60 } };
+    if (name === "device_stream") return {
+      ...batch(0, [0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0xaa, 0, 0, 1, 0x68, 0xbb, 0, 0, 0, 1, 0x65, 0xcc]),
+      structuredContent: { sessionId: current.id, streamId: "1".padStart(48, "0"), url: "ws://blocked", format: "h264", codec: "avc1.42E01F", fps: 60 },
+    };
     if (name === "device_stream_read") return new Promise(resolve => { reads.push({ resolve }); });
     if (name === "device_input") return new Promise(resolve => { inputs.push({ events: args.events as unknown[], resolve }); });
     if (name === "device_action") return captured("action-still");
@@ -663,12 +676,11 @@ test("live video keeps one read pending and streams touches and Home without Xco
     await flush();
     assert.equal(calls.find(call => call.name === "device_stream")!.args.maxDimension, 1024, "video is sized to the frame's device pixels");
     assert.equal(reads.length, 1, "one read is pending, leaving host request capacity for input");
-    reads[0]!.resolve(batch(0, [0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0xaa, 0, 0, 1, 0x68, 0xbb, 0, 0, 0, 1, 0x65, 0xcc]));
+    assert.equal(decoders[0]!.chunks.length, 1, "the opening keyframe was decoded before the first standalone read returned");
+    const activity = [{ id: 1, summary: "Tap Settings", at: new Date().toISOString() }];
+    reads[0]!.resolve(batch(1, [0, 0, 1, 0x41, 0xcc], { activity }));
     await flush();
     assert.equal(reads.length, 2, "the next read starts once a batch arrives");
-    const activity = [{ id: 1, summary: "Tap Settings", at: new Date().toISOString() }];
-    reads[1]!.resolve(batch(1, [0, 0, 1, 0x41, 0xcc], { activity }));
-    await flush();
     assert.deepEqual(decoders[0]!.chunks.map(chunk => chunk.init.type), ["key", "delta"]);
     decoders[0]!.callbacks.output({ timestamp: decoders[0]!.chunks.at(-1)!.init.timestamp, displayWidth: 402, displayHeight: 874, close() {} } as unknown as VideoFrame);
     await flush();
@@ -747,17 +759,17 @@ test("live video keeps one read pending and streams touches and Home without Xco
     assert.match(viewer.getSnapshot().inputError!, /SimulatorKit is missing/, "successful slow input doesn't hide a failed live delivery");
 
     // A device the agent connected before the viewer opened is not followed; a later one is.
-    reads[2]!.resolve(batch(2, [0, 0, 1, 0x41, 0xcc], { activity, focus: { deviceId: "stale", deviceName: "Stale Simulator", at: "2000-01-01T00:00:00.000Z" } }));
+    reads[1]!.resolve(batch(2, [0, 0, 1, 0x41, 0xcc], { activity, focus: { deviceId: "stale", deviceName: "Stale Simulator", at: "2000-01-01T00:00:00.000Z" } }));
     await flush();
     assert.equal(viewer.getSnapshot().activity, undefined, "a repeated activity does not restore an obsolete mark");
     assert.equal(calls.some(call => call.name === "device_connect"), false);
-    reads[3]!.resolve(batch(3, [0, 0, 1, 0x41, 0xcc], { focus: { deviceId: "other", deviceName: "Other Simulator", at: new Date(Date.now() + 1000).toISOString() } }));
+    reads[2]!.resolve(batch(3, [0, 0, 1, 0x41, 0xcc], { focus: { deviceId: "other", deviceName: "Other Simulator", at: new Date(Date.now() + 1000).toISOString() } }));
     await flush();
     assert.deepEqual(calls.filter(call => call.name === "device_connect").map(call => call.args), [{ deviceId: "other" }]);
     assert.match(viewer.getSnapshot().notice, /Other Simulator is unavailable/);
 
     // A skipped batch would corrupt the decoder's reference chain, so video reconnects instead.
-    reads[4]!.resolve(batch(5, [0, 0, 1, 0x41, 0xcc]));
+    reads[3]!.resolve(batch(5, [0, 0, 1, 0x41, 0xcc]));
     await flush();
     assert.equal(viewer.getSnapshot().videoReady, false);
     assert.match(viewer.getSnapshot().videoMessage, /out of order/);
