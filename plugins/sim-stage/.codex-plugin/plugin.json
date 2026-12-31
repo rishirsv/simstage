@@ -1,6 +1,6 @@
 {
   "name": "sim-stage",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "View and control local Apple simulators and connected devices through Xcode.",
   "author": {
     "name": "Rishi Sharma",

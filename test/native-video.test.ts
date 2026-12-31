@@ -87,6 +87,14 @@ test("native output honors CoreMedia framing and keeps concurrent output records
     }
   });
 
+  await t.test("a lost simulator touch reply stops the stream without replaying the gesture", async () => {
+    const result = await run(executable, ["lost-touch-reply", "4"]);
+    assert.equal(result.code, 0, result.stderr);
+    const events = helperEvents(result.stderr);
+    assert.equal(events.filter(event => event.event === "error").length, 1);
+    assert.deepEqual(events.filter(event => event.event === "input-complete").map(event => event.success), [true, false]);
+  });
+
   await t.test("paired contacts rotate and lift immediately on a rejected move or release", async () => {
     for (const mode of ["paired-touch", "rejected-move"]) {
       const result = await run(executable, [mode, "4"]);

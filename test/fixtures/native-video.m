@@ -130,6 +130,7 @@ static IndigoMessage *fixtureMouse(CGPoint *location, CGPoint *windowLocation, u
 - (dispatch_queue_t)fixtureQueue;
 - (BOOL)awaitTap:(const char *)line;
 - (void)setOrientation:(uint32_t)value;
+- (void)useTouchSocket:(int)fd;
 @end
 @implementation TouchReleaseFixture
 - (instancetype)init {
@@ -160,6 +161,7 @@ static IndigoMessage *fixtureMouse(CGPoint *location, CGPoint *windowLocation, u
     return dispatch_semaphore_wait(self.completed, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0;
 }
 - (void)setOrientation:(uint32_t)value { atomic_store(&touchOrientation, value); }
+- (void)useTouchSocket:(int)fd { touchSocket = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES]; }
 @end
 
 static CMSampleBufferRef makeSample(int headerLength, uint8_t marker, size_t payloadLength, BOOL notSync, BOOL truncated, BOOL hevc) {
@@ -270,6 +272,30 @@ int main(int argc, char **argv) {
             if (![touch awaitTap:"tap 3 0.75 0.5 2 0.1"]) return 2;
             if (touch.hasTouch || touch.attempts != 6 || sentContact.x != 330) return 3;
             [touch stop];
+            return 0;
+        }
+        if ([mode isEqualToString:@"lost-touch-reply"]) {
+            int sockets[2];
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)) return 1;
+            TouchReleaseFixture *touch = [TouchReleaseFixture new];
+            [touch useTouchSocket:sockets[0]];
+            [touch setOrientation:3];
+            // The guest accepts a rotated pair, then disconnects after receiving a move.
+            if (write(sockets[1], "A", 1) != 1) return 2;
+            [touch command:"t d 0.25 0.25 0.75 0.75"];
+            [touch command:"ack 1"];
+            TouchSample sample;
+            if (!touch.hasTouch || read(sockets[1], &sample, sizeof(sample)) != sizeof(sample) || sample.contacts != 2 ||
+                !CGPointEqualToPoint(sample.points[0], CGPointMake(.25, .75)) ||
+                !CGPointEqualToPoint(sample.points[1], CGPointMake(.75, .25))) return 3;
+            if (shutdown(sockets[1], SHUT_WR)) return 4;
+            [touch command:"t m 0.25 0.5 0.75 0.5"];
+            [touch command:"ack 2"];
+            if (!stopping || touch.hasTouch || touch.attempts) return 5;
+            [touch stop];
+            TouchSample received[2];
+            if (recv(sockets[1], received, sizeof(received), MSG_DONTWAIT) != sizeof(sample)) return 6;
+            close(sockets[1]);
             return 0;
         }
         if ([mode isEqualToString:@"paired-touch"] || [mode isEqualToString:@"rejected-move"]) {
