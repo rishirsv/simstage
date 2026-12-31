@@ -66,7 +66,10 @@ export class AccessUnitReader {
         // A complete packet already has the WebSocket wire format. Allocate
         // at most once when the OS splits a large packet across pipe reads.
         if (chunk.length - offset >= size) {
-          this.emit(chunk.subarray(offset, offset + size), consume);
+          // Bun can hand a 512-byte delta to us in a 64 KiB pipe allocation.
+          // Keep short reads from pinning that allocation while the relay waits.
+          const packet = chunk.subarray(offset, offset + size);
+          this.emit(chunk.byteLength * 4 < chunk.buffer.byteLength ? Buffer.from(packet) : packet, consume);
           offset += size;
           continue;
         }
