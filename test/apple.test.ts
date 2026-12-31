@@ -951,8 +951,8 @@ const inUse = (key: string) => ({ isError: true, content: [{ type: 'text', text:
 /** Above macOS's process ID limit, so never a live process. */
 const crashedPid = 999_999;
 
-async function presentationFixture(t: TestContext) {
-  const f = await fixture(t);
+async function presentationFixture(t: TestContext, video?: SimulatorVideo) {
+  const f = await fixture(t, 60_000, video);
   const id = crypto.randomUUID();
   const guest = { slow: false, failWrite: false, beforeRead: async () => {} };
   f.setCommandHook(async args => {
@@ -1054,6 +1054,23 @@ for (const { scenario, source, changeAt } of [
     await f.hub.capture(session.id, { background: true });
     assert.equal(reads, 3, 'an unchanged screen must not be cached as settled');
   }
+});
+
+test('a link with active video waits for motion to finish before accepting the first quiet screen', async t => {
+  const video = new SimulatorVideo();
+  const { f, session } = await presentationFixture(t, video);
+  const source = 'Application bundle identifier: com.apple.mobilesafari\n' + portrait;
+  await writeFile(f.hierarchyPath, source);
+  let waits = 0;
+  video.waitForIdle = async () => {
+    if (++waits === 1) return false;
+    await writeFile(f.hierarchyPath, settingsHierarchy);
+    return true;
+  };
+  const result = await f.hub.action(session.id, { type: 'openURL', url: 'App-prefs:root=General' }, { screenshot: 'never' });
+  assert.equal(result.bundleId, 'com.apple.Preferences');
+  assert.equal(result.settled, true);
+  assert.equal(f.commands.filter(args => args[1] === 'openurl').length, 1);
 });
 
 test('temporary controls require a single holder and restore before handing off a shared simulator', async t => {

@@ -1283,28 +1283,26 @@ export class AppleHub {
         // The first quiet interval can precede the app's response. If frames
         // resume during the read or launch still shows the old app, spend
         // the remaining settle budget on observation only. Never repeat input.
-        let budget = launched ? APP_FOREGROUND_TIMEOUT_MS : 2500;
+        let budget = launched || settlingLink ? APP_FOREGROUND_TIMEOUT_MS : 2500;
+        let unchangedWhileIdle = false;
         const deadline = performance.now() + budget;
         do {
           const settling = simulator ? this.video.waitForIdle(sessionId, Math.min(2000, budget)) ?? this.observer?.waitForIdle(sessionId, Math.min(2500, budget)) : undefined;
           const stills = () => this.waitForIdle(session, Math.min(2500, deadline - performance.now()));
           const idle = await (settling?.catch(stills) ?? stills());
           const moved = idle && simulator ? this.video.watchFrames(sessionId) : undefined;
-          const firstRead = !observation;
           observation = await synthesize('');
           if (generation !== session.inputGeneration) break;
-          // Xcode can still return the source screen after openurl and a quiet
-          // interval. Re-read once, even if that first read spent the budget.
-          // An intentional same-screen link is indistinguishable from a delay.
-          if (linkSource !== undefined && session.snapshot?.key === linkSource) {
-            if (!firstRead) break;
-            observation = await synthesize('');
-            if (generation !== session.inputGeneration || session.snapshot?.key === linkSource) break;
-          }
           const observed = session.snapshot?.bundleId;
           const oldApp = launched && observed && observed !== launched;
-          quiet = idle && !moved?.() && !oldApp;
-          if (quiet || (!idle && !oldApp)) break;
+          const oldScreen = linkSource !== undefined && session.snapshot?.key === linkSource;
+          const stable = idle && !moved?.();
+          quiet = stable && !oldApp && !oldScreen;
+          if (quiet || (!idle && !oldApp && !oldScreen)) break;
+          // A link may target the current page. Confirm an unchanged screen
+          // across two quiet intervals, never two reads during the same motion.
+          if (stable && oldScreen && unchangedWhileIdle) break;
+          unchangedWhileIdle = stable && oldScreen;
           budget = Math.floor(deadline - performance.now());
         } while (budget >= 150);
       }
