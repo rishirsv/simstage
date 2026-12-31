@@ -1036,11 +1036,11 @@ for (const { scenario, source, changeAt } of [
   { scenario: 'a link to the current screen', source: settingsHierarchy, changeAt: 0 },
 ]) test(`opening a link handles ${scenario} without replay`, async t => {
   const { f, session } = await presentationFixture(t);
+  // Viewer navigation since connect can leave the session's snapshot behind.
   await writeFile(f.hierarchyPath, source);
-  await f.hub.capture(session.id);
   let reads = 0;
   f.setToolHook(async (name, args) => {
-    if (name !== 'DeviceInteractionSynthesize') return;
+    if (name !== 'DeviceInteractionSynthesize' || !f.commands.some(command => command[1] === 'openurl')) return;
     assert.equal(args.interactionCommand, '');
     if (++reads === changeAt) await writeFile(f.hierarchyPath, settingsHierarchy);
   });

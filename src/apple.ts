@@ -1097,9 +1097,10 @@ export class AppleHub {
       const target = 'element' in action ? action.element : undefined;
       let hierarchy: string | undefined;
       if (target?.ref && options.snapshot === undefined) throw new Error('Element refs require the snapshot from the current observation. Observe again before acting.');
-      if (target || options.snapshot !== undefined || action.type === 'type' || action.type === 'path') {
+      const settlingLink = action.type === 'openURL' && options.settle !== false;
+      if (target || options.snapshot !== undefined || action.type === 'type' || action.type === 'path' || settlingLink) {
         // The user or app can navigate without passing through this hub.
-        // Re-observe inside the same queue operation before trusting old refs.
+        // Refresh refs and the source screen for link comparisons in this operation.
         hierarchy = (await this.nativeCapture(session)).hierarchy;
         if (options.snapshot !== undefined && options.snapshot !== session.snapshot?.id) {
           throw new Error('Accessibility snapshot is stale. Get the simulator state again before using an element reference.');
@@ -1132,7 +1133,7 @@ export class AppleHub {
         ...(element ? { ref: element.ref } : {}), ...(at ? { point: at } : {}), ...(to ? { to } : {}),
       });
       const generation = session.inputGeneration;
-      const linkSource = action.type === 'openURL' ? session.snapshot?.key : undefined;
+      const linkSource = settlingLink ? session.snapshot?.key : undefined;
       let observation: NativeObservation | undefined;
       let launched: string | undefined;
       switch (action.type) {
