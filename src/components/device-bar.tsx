@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ChevronDown, LoaderCircle, Pause, Play, Unplug } from "lucide-react";
+import { ChevronDown, Keyboard, LoaderCircle, Pause, Play, Unplug } from "lucide-react";
 import { Popover } from "radix-ui";
 import { Button } from "./ui/button.js";
 import { DeviceChooser } from "./device-picker.js";
@@ -41,13 +41,13 @@ export function DeviceBar({ state, controls }: { state: ViewerState; controls?: 
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>
-    <span id="video-status" role="status" title={detail} className="device-status" data-paused={!state.liveEnabled}>
-      {pending ? <LoaderCircle className="animate-spin" aria-hidden="true" /> :
-        <span className="status-dot" data-state={!state.liveEnabled ? "off" : state.videoError || state.inputError ? "error" : "live"} />}
+    <span id="video-status" role="status" className="device-status">
+      {pending && <LoaderCircle className="animate-spin" aria-hidden="true" />}
+      <Keyboard className="keyboard-focus" aria-hidden="true" />
       <span className={state.liveEnabled ? "sr-only" : undefined}>{status}</span>
     </span>
     {state.connecting && !open ? <Button size="sm" variant="ghost" onClick={cancelConnection}>Cancel</Button> :
-      <Button id="live" variant="ghost" size="icon" className="control-button device-pause" aria-label={pauseLabel} title={pauseLabel} disabled={!state.initialized || state.ended} onClick={() => setLive(!state.liveEnabled)}>{state.liveEnabled ? <Pause /> : <Play />}</Button>}
+      <Button id="live" variant="ghost" size="icon" className="control-button device-pause" aria-label={pauseLabel} title={`${pauseLabel} · ${detail}`} disabled={!state.initialized || state.ended} onClick={() => setLive(!state.liveEnabled)}>{state.liveEnabled ? <Pause /> : <Play />}</Button>}
     {controls}
   </header>;
 }

@@ -89,7 +89,7 @@ export function SimStage() {
       {state.session && panel && <aside className="panel" aria-label="Device inspection and settings">
         <Tabs value={panel} onValueChange={value => openPanel(value as Panel)}>
           <div className="panel-head">
-            <TabsList variant="line">
+            <TabsList>
               <TabsTrigger value="elements" aria-label="Elements" title="Elements"><ListTree /><span>Elements</span></TabsTrigger>
               <TabsTrigger value="appearance" aria-label="Appearance" title="Appearance"><SlidersHorizontal /><span>Appearance</span></TabsTrigger>
               {simulator && <TabsTrigger value="tools" aria-label="Tools" title="Simulator tools"><MonitorCog /><span>Tools</span></TabsTrigger>}
