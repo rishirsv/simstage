@@ -103,11 +103,11 @@ export type CaptureState = Omit<Capture, "screenshot" | "elements"> & {
 
 const point = z.number().finite().nonnegative();
 export const elementTargetSchema = z.object({
-  ref: z.string().regex(/^e\d+$/).optional().describe("Element ref from the latest element list, e.g. \"e12\""),
-  label: z.string().min(1).max(500).optional().describe("Accessibility label, exact match first, then substring"),
+  ref: z.string().regex(/^e\d+$/).optional().describe("Latest ref, e.g. e12"),
+  label: z.string().min(1).max(500).optional().describe("Exact label, then substring"),
   identifier: z.string().min(1).max(500).optional().describe("Accessibility identifier"),
-  role: z.string().min(1).max(60).optional().describe("Narrow a label/identifier match to a role such as Button or TextField"),
-  index: z.number().int().nonnegative().optional().describe("Pick among several matches, in list order"),
+  role: z.string().min(1).max(60).optional().describe("Role filter, e.g. Button"),
+  index: z.number().int().nonnegative().optional().describe("Zero-based match index"),
 });
 export type ElementTarget = z.infer<typeof elementTargetSchema>;
 const coordinateTarget = (action: { x?: number; y?: number; element?: ElementTarget }) =>

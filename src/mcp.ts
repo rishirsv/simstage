@@ -26,7 +26,7 @@ const deviceId = z.string().min(1).max(200);
 const sessionId = z.string().uuid();
 const streamId = z.string().regex(/^[a-f0-9]{48}$/);
 const dimension = z.number().int().min(minStreamDimension).max(maxStreamDimension);
-const resolution = z.enum(["points", "full"]).optional().describe("Image size. Leave unset: the default sizes the screenshot in logical points so image pixels equal tap coordinates.");
+const resolution = z.enum(["points", "full"]).optional().describe("Default pixels match logical tap points.");
 export const toolInputs = {
   ...computerInputs,
   open_sim_stage: z.object({}),
@@ -38,11 +38,11 @@ export const toolInputs = {
     takeOver: z.boolean().optional().describe("Join a session another tool holds on this device. Ask the user first. Sharing a live Sim Stage instance also requires share: true."),
   }),
   simulator_create: z.object({
-    deviceType: z.string().min(1).max(200).optional().describe("Simulator type such as \"iPhone 17 Pro\" or \"iPad Air 13-inch (M4)\"; an unknown name lists the choices."),
-    runtime: z.string().min(1).max(100).optional().describe("Runtime such as \"iOS 27.2\" or \"iOS 27\"; the newest that supports the type when unset."),
-    cloneFrom: deviceId.optional().describe("ID of a shut-down simulator to copy with its apps and data, instead of deviceType."),
-    name: z.string().min(1).max(100).optional().describe("Name for the new simulator; defaults to the type with \"(Sim Stage)\"."),
-    connect: z.boolean().default(true).describe("Boot the simulator and open a session (default true)."),
+    deviceType: z.string().min(1).max(200).optional().describe("Model, e.g. iPhone 17 Pro. Unknown names list choices."),
+    runtime: z.string().min(1).max(100).optional().describe("Newest compatible by default, e.g. iOS 27.2."),
+    cloneFrom: deviceId.optional().describe("Shut-down simulator ID to copy with apps and data instead of deviceType."),
+    name: z.string().min(1).max(100).optional().describe("Defaults to the model plus (Sim Stage)."),
+    connect: z.boolean().default(true).describe("Boot and connect."),
   }).refine(value => Boolean(value.deviceType) !== Boolean(value.cloneFrom), "Choose either deviceType or cloneFrom."),
   simulator_delete: z.object({ deviceId, requireDisconnected: z.boolean().optional().describe("Refuse deletion if any local session is connected.") }),
   simulator_claim: z.object({ deviceId }),
@@ -62,41 +62,41 @@ export const toolInputs = {
 export type ToolName = keyof typeof toolInputs;
 
 /** A compact, agent-readable description of the screen. The raw hierarchy stays out of model context. */
-export function describeCapture(capture: Capture): string {
+export function describeCapture(capture: Capture, heading?: string): string {
   const { session, coordinateSpace, screenshot } = capture;
   const lines = [
-    `${session.device.name} (${session.device.kind}, ${session.device.runtime}) · session ${session.id}`,
+    heading ?? `${session.device.name} (${session.device.kind}, ${session.device.runtime}) · session ${session.id}`,
     [capture.bundleId && `App: ${capture.bundleId}`, `Screen: ${coordinateSpace.width}×${coordinateSpace.height} pt`, capture.deviceOrientation && capture.deviceOrientation !== "Unknown" && `Orientation: ${capture.deviceOrientation}`, capture.snapshot !== undefined && `Snapshot: ${capture.snapshot}`].filter(Boolean).join(" · "),
   ];
-  if (capture.settled === false) lines.push("The screen may still be changing. Check the current state before the next action.");
+  if (capture.settled === false) lines.push("Screen may still be changing. Check again before acting.");
   if (capture.settings && Object.keys(capture.settings).length) {
     lines.push(`Settings: ${Object.entries(capture.settings).map(([name, value]) => `${name} ${value}`).join(", ")}. Restore changed settings when finished.`);
   }
   if (!screenshot) {
     lines.push(capture.elements?.length
-      ? "No screenshot attached; the elements below describe the screen. Pass screenshot: \"always\" to check visual details such as layout, color or images."
-      : "No screenshot attached.");
+      ? 'No screenshot. Use screenshot: "always" for visuals.'
+      : "No screenshot.");
   } else if (screenshot.width === Math.round(coordinateSpace.width) && screenshot.height === Math.round(coordinateSpace.height)) {
-    lines.push("Screenshot pixels are logical points: a pixel position in the image is a tap coordinate.");
+    lines.push("Screenshot pixels match tap coordinates.");
   } else {
-    lines.push(`Screenshot is ${screenshot.width}×${screenshot.height} px; scale positions to the ${coordinateSpace.width}×${coordinateSpace.height} pt coordinate space before tapping.`);
+    lines.push(`Screenshot ${screenshot.width}×${screenshot.height} px. Scale positions to screen points before tapping.`);
   }
   if (capture.elements) {
-    lines.push("", capture.elements.length
-      ? `Elements (${capture.elements.length}). Act on one with device_action, include the Snapshot value, e.g. action {"type":"tap","element":{"ref":"e1"}}; "@ x,y" is its tap point, followed by its size in points:`
-      : "No accessibility elements reported for this screen; use screenshot coordinates.");
+    lines.push(capture.elements.length
+      ? `Elements (${capture.elements.length}). Refs require snapshot. @x,y tap point and width×height in pt.`
+      : "No accessibility elements. Use a screenshot to locate targets.");
     lines.push(...capture.elements.map(formatElement));
   } else {
-    lines.push("", "Accessibility elements are hidden. Capture with accessibilityEnabled: true to target elements by ref or label.");
+    lines.push("Accessibility elements are hidden. Use accessibilityEnabled: true for refs.");
   }
   return lines.join("\n");
 }
 
-export function captureResult(capture: Capture): CallToolResult {
+export function captureResult(capture: Capture, heading?: string): CallToolResult {
   const { screenshot, elements: _elements, hierarchy, ...rest } = capture;
   const state: CaptureState = { ...rest, ...(screenshot ? { screenshot: { mimeType: screenshot.mimeType, width: screenshot.width, height: screenshot.height } } : {}) };
   return {
-    content: [{ type: "text", text: describeCapture(capture) }, ...(screenshot ? [{ type: "image" as const, data: screenshot.data, mimeType: screenshot.mimeType }] : [])],
+    content: [{ type: "text", text: describeCapture(capture, heading) }, ...(screenshot ? [{ type: "image" as const, data: screenshot.data, mimeType: screenshot.mimeType }] : [])],
     // The viewer shows the raw tree; keeping it in _meta keeps it out of model context.
     _meta: { [DATA_META_KEY]: state, ...(hierarchy !== undefined ? { [HIERARCHY_META_KEY]: redactSecureFieldValues(hierarchy) } : {}) },
   };
@@ -152,14 +152,13 @@ const origins = {
   "other-tool": " Took over another tool's Xcode session. That tool may still drive the device, and Sim Stage will not end its session.",
 } as const;
 export function describeConnection(session: ConnectedSession): string {
-  return `Connected to ${session.device.name} (${session.device.kind}, ${session.device.runtime}). Session ID: ${session.id}.${origins[session.origin]} The viewer now shows this device. The current screen follows; use its snapshot for element refs.`;
+  return `Connected to ${session.device.name} (${session.device.kind}, ${session.device.runtime}). Session ID: ${session.id}.${origins[session.origin]} The viewer now shows this device.`;
 }
 function connectionResult(session: ConnectedSession, prefix = ""): CallToolResult {
-  const result = captureResult(session.observation);
+  const result = captureResult(session.observation, prefix + describeConnection(session));
   const observation = result._meta?.[DATA_META_KEY] as CaptureState;
   return {
     ...result,
-    content: [{ type: "text", text: `${prefix}${describeConnection(session)}\n\n${describeCapture(session.observation)}` }, ...result.content.filter(item => item.type !== "text")],
     _meta: { ...result._meta, [DATA_META_KEY]: { id: session.id, device: session.device, accessibilityEnabled: session.accessibilityEnabled, origin: session.origin, observation } },
   };
 }
@@ -295,12 +294,12 @@ export function createHubServer(hub: Hub, assetRoot: URL): McpServer {
   const definitions: { name: ToolName; title: string; description: string; readOnly: boolean; destructive?: boolean; openWorld?: boolean; appOnly?: boolean; opening?: OpenAIUiToolMetadata }[] = [
     { name: "open_sim_stage", title: "Sim Stage", description: "Open the local Sim Stage. View and control simulators or connected Apple devices beside the conversation.", readOnly: true, opening: { entrypoints: [{ type: "global" }, { type: "thread" }], preferredModelDisplayMode: "inline" } },
     { name: "sim_stage_preferences", title: "Sim Stage settings", description: "Open Sim Stage device and accessibility controls.", readOnly: true, opening: { entrypoints: [{ type: "settings", searchTerms: ["device", "simulator", "accessibility"] }] } },
-    { name: "sim_stage_status", title: "List Apple devices", description: "List sessions open on this server (reuse their session IDs), devices open in other Sim Stage chats or windows, running devices, shut-down simulators and paired physical devices. Physical-device availability reflects discovery and pairing; device_connect confirms Apple's interaction eligibility.", readOnly: true },
-    { name: "device_connect", title: "Connect device", description: "Open an interaction session on a device ID from sim_stage_status and show it in the viewer. Boots a stopped simulator. If this server already has a session for the device, returns it; if another Sim Stage instance holds the device, refuses by default. Only share: true explicitly joins for shared control. A device held by another tool needs takeOver: true, after asking the user. Returns a session ID for the other tools; Xcode's session key stays on the server.", readOnly: false, destructive: true },
-    { name: "simulator_create", title: "Create simulator", description: "Create a new simulator by device type (for example \"iPhone 17 Pro\"), optionally on a specific runtime, or clone a shut-down simulator with its apps and data. By default it boots the simulator and opens a session, returning the session ID. Use it to test without disturbing the user's own simulators.", readOnly: false },
+    { name: "sim_stage_status", title: "List Apple devices", description: "List reusable sessions, devices open elsewhere, simulators and paired physical devices. Only device_connect confirms interaction eligibility.", readOnly: true },
+    { name: "device_connect", title: "Connect device", description: "Show a sim_stage_status device in the viewer. Reuse a local session or boot and connect. Returns the session ID and screen. Busy devices require explicit sharing. Ask before taking over another tool’s session.", readOnly: false, destructive: true },
+    { name: "simulator_create", title: "Create simulator", description: "Create an isolated test simulator or clone a shut-down one with its data. By default, boot and return a session ID.", readOnly: false },
     { name: "simulator_claim", title: "Claim abandoned simulator", description: "Explicitly claim cleanup ownership of a simulator previously created by Sim Stage. Refuses a live creator, any active session, or a device not recorded as created by Sim Stage. Does not boot or erase the device. Inspect its ID and abandonment status first.", readOnly: false, destructive: false },
     { name: "simulator_delete", title: "Delete simulator", description: "Delete a disposable simulator owned by this instance. Refuses user devices, another creator, or any foreign holder. Disconnects local sessions before exact-device shutdown and deletion. Recover abandoned Sim Stage devices explicitly with simulator_claim.", readOnly: false, destructive: true },
-    { name: "device_capture", title: "Capture device screen", description: "Observe the device: returns the on-screen accessibility elements (role, label, identifier, value, tap point) as text, plus a screenshot sized in logical points when the elements cannot describe the screen or screenshot is \"always\". Call this before acting, then act on elements by ref with device_action. accessibilityEnabled shows or hides elements and saves that preference for this viewer session; it does not change VoiceOver.", readOnly: false, destructive: true },
+    { name: "device_capture", title: "Capture device screen", description: "Observe accessibility targets and optional screenshot before device_action. Use current refs with snapshot. accessibilityEnabled changes the viewer’s element preference by default and leaves VoiceOver alone.", readOnly: false, destructive: true },
     { name: "device_frame", title: "Stream device frame", description: "Return a compressed screen-only frame for the live viewer. No accessibility hierarchy or settings.", readOnly: true, appOnly: true },
     { name: "device_stream", title: "Stream simulator video", description: "Start a stateful live hardware HEVC or H.264 simulator video connection for the viewer. Accessibility and device actions continue through MCP tools.", readOnly: false, appOnly: true },
     { name: "device_stream_read", title: "Read simulator video", description: "Read a bounded batch of native video access units through the host transport for the embedded viewer.", readOnly: true, appOnly: true },
@@ -314,11 +313,11 @@ export function createHubServer(hub: Hub, assetRoot: URL): McpServer {
     { name: "device_disconnect", title: "Disconnect device", description: "End the Apple interaction session and release its resources.", readOnly: false, destructive: true },
     { name: "simulator_get_state", title: "Observe simulator", description: "Simulator computer use: get the selected simulator's accessibility elements, logical point coordinates and snapshot, with a screenshot when the elements cannot describe the screen or screenshot is \"always\". Use element numbers or refs with this snapshot for input. Observations do not change the viewer's accessibility preference. Requires a device_connect session for a simulator.", readOnly: true },
     { name: "simulator_screenshot", title: "Simulator screenshot", description: "Simulator computer use: always capture an image of the selected simulator's screen, sized in logical points, without the element list. Returns coordinateSpace for mapping image positions. Does not change the viewer's accessibility preference.", readOnly: true },
-    { name: "simulator_click", title: "Click simulator", description: "Click, double click or long press inside the selected simulator. Target an element number/ref with the snapshot from simulator_get_state, an accessibility selector, or [x,y] in logical points. Returns the resulting screen and accessibility elements. Input never targets the Mac desktop.", readOnly: false, destructive: true, openWorld: true },
-    { name: "simulator_drag", title: "Drag in simulator", description: "Drag from one logical [x,y] point to another inside the selected simulator. Returns the resulting screen and accessibility state. Use current simulator_get_state coordinates.", readOnly: false, destructive: true, openWorld: true },
-    { name: "simulator_scroll", title: "Scroll simulator", description: "Scroll the selected simulator, optionally at a logical [x,y] point or within an accessibility element. Down reveals content below; right reveals content to the right. Distance is a fraction of the visible region. Returns the resulting screen. Gestures reach the foreground app and can trigger its refresh or other behavior.", readOnly: false, destructive: true, openWorld: true },
-    { name: "simulator_type_text", title: "Type in simulator", description: "Type literal Unicode text inside the selected simulator, optionally focusing a target first. Target accepts [x,y], a selector or an element number/ref with its snapshot. Focus and typing execute together. Returns the resulting screen and accessibility state.", readOnly: false, destructive: true, openWorld: true },
-    { name: "simulator_press_key", title: "Press simulator key", description: "Press a supported keyboard or hardware key on the selected simulator: Return, Tab, Backspace, Home, Lock, VolumeUp or VolumeDown. Returns the resulting screen. Modifier shortcuts and desktop keyboard events are not exposed.", readOnly: false, destructive: true, openWorld: true },
+    { name: "simulator_click", title: "Click simulator", description: "Click, double-click or long-press in the simulator only. Pair refs or numbers with snapshot. Returns the resulting screen and elements.", readOnly: false, destructive: true, openWorld: true },
+    { name: "simulator_drag", title: "Drag in simulator", description: "Drag between logical [x,y] points from simulator_get_state. Returns the resulting screen and elements.", readOnly: false, destructive: true, openWorld: true },
+    { name: "simulator_scroll", title: "Scroll simulator", description: "Scroll by a fraction of the visible region, optionally within a target. Down reveals content below. Gestures may trigger app actions such as refresh. Returns the resulting screen.", readOnly: false, destructive: true, openWorld: true },
+    { name: "simulator_type_text", title: "Type in simulator", description: "Type literal Unicode into the simulator, optionally focusing a target in the same action. Returns the resulting screen and elements.", readOnly: false, destructive: true, openWorld: true },
+    { name: "simulator_press_key", title: "Press simulator key", description: "Press a keyboard or hardware key in the simulator only. No modifier shortcuts. Returns the resulting screen.", readOnly: false, destructive: true, openWorld: true },
   ];
   const tools: Tool[] = [];
   for (const definition of definitions) {
