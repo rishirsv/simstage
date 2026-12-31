@@ -1132,6 +1132,7 @@ export class AppleHub {
         ...(element ? { ref: element.ref } : {}), ...(at ? { point: at } : {}), ...(to ? { to } : {}),
       });
       const generation = session.inputGeneration;
+      const linkSource = action.type === 'openURL' ? session.snapshot?.key : undefined;
       let observation: NativeObservation | undefined;
       let launched: string | undefined;
       switch (action.type) {
@@ -1288,8 +1289,17 @@ export class AppleHub {
           const stills = () => this.waitForIdle(session, Math.min(2500, deadline - performance.now()));
           const idle = await (settling?.catch(stills) ?? stills());
           const moved = idle && simulator ? this.video.watchFrames(sessionId) : undefined;
+          const firstRead = !observation;
           observation = await synthesize('');
           if (generation !== session.inputGeneration) break;
+          // Xcode can still return the source screen after openurl and a quiet
+          // interval. Re-read once, even if that first read spent the budget.
+          // An intentional same-screen link is indistinguishable from a delay.
+          if (linkSource !== undefined && session.snapshot?.key === linkSource) {
+            if (!firstRead) break;
+            observation = await synthesize('');
+            if (generation !== session.inputGeneration || session.snapshot?.key === linkSource) break;
+          }
           const observed = session.snapshot?.bundleId;
           const oldApp = launched && observed && observed !== launched;
           quiet = idle && !moved?.() && !oldApp;

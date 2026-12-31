@@ -1020,13 +1020,40 @@ test('opening an app link returns a fresh observation and never replays uncertai
   const result = await f.hub.action(session.id, action, { settle: false });
   assert.equal(result.bundleId, 'dev.example.books');
   assert.notEqual(result.snapshot, session.observation.snapshot);
-  f.setCommandHook(async () => { throw new Error('lost reply'); });
-  const unknown = await callHubTool(f.hub, 'device_action', { sessionId: session.id, action: { type: 'openURL', url: 'reader://articles/43' } });
+  const url = 'reader://articles/43?code=private-code';
+  f.setCommandHook(async args => { throw new Error('lost reply for ' + args.join(' ')); });
+  const unknown = await callHubTool(f.hub, 'device_action', { sessionId: session.id, action: { type: 'openURL', url } });
   assert.equal(unknown.isError, true);
-  assert.ok(!JSON.stringify(unknown.content).includes('reader://'));
+  assert.doesNotMatch(JSON.stringify(unknown), /reader:\/\/|private-code/);
   assert.deepEqual(f.commands.filter(args => args[1] === 'openurl'), [
-    ['simctl', 'openurl', id, action.url], ['simctl', 'openurl', id, 'reader://articles/43'],
+    ['simctl', 'openurl', id, action.url], ['simctl', 'openurl', id, url],
   ]);
+});
+
+for (const { scenario, source, changeAt } of [
+  { scenario: 'a stale first read before the app changes', source: 'Application bundle identifier: com.apple.mobilesafari\n' + portrait, changeAt: 2 },
+  { scenario: 'immediate navigation within the same app', source: settingsHierarchy.replaceAll("label: 'General'", "label: 'Account'"), changeAt: 1 },
+  { scenario: 'a link to the current screen', source: settingsHierarchy, changeAt: 0 },
+]) test(`opening a link handles ${scenario} without replay`, async t => {
+  const { f, session } = await presentationFixture(t);
+  await writeFile(f.hierarchyPath, source);
+  await f.hub.capture(session.id);
+  let reads = 0;
+  f.setToolHook(async (name, args) => {
+    if (name !== 'DeviceInteractionSynthesize') return;
+    assert.equal(args.interactionCommand, '');
+    if (++reads === changeAt) await writeFile(f.hierarchyPath, settingsHierarchy);
+  });
+  const result = await f.hub.action(session.id, { type: 'openURL', url: 'App-prefs:root=General' }, { screenshot: 'never' });
+  assert.equal(result.bundleId, 'com.apple.Preferences');
+  assert.ok(result.elements?.some(element => element.label === 'General'));
+  assert.equal(result.settled, changeAt !== 0);
+  assert.equal(reads, changeAt || 2);
+  assert.equal(f.commands.filter(args => args[1] === 'openurl').length, 1);
+  if (!changeAt) {
+    await f.hub.capture(session.id, { background: true });
+    assert.equal(reads, 3, 'an unchanged screen must not be cached as settled');
+  }
 });
 
 test('temporary controls require a single holder and restore before handing off a shared simulator', async t => {
