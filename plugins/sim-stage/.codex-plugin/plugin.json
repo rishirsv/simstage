@@ -1,6 +1,6 @@
 {
   "name": "sim-stage",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "View and control local Apple simulators and connected devices through Xcode.",
   "author": {
     "name": "Rishi Sharma",
@@ -34,7 +34,7 @@
     "logo": "./assets/logo.png",
     "composerIcon": "./assets/composer.png",
     "defaultPrompt": [
-      "Show my available Apple simulators in Sim Stage.",
+      "Open the Sim Stage widget and show my available simulators.",
       "Open Settings on the selected simulator and inspect its controls.",
       "Compare light and dark appearance, then restore the original setting."
     ],

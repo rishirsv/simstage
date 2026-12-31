@@ -8,6 +8,15 @@ import test from "node:test";
 import { AccessUnitReader } from "../src/video.js";
 import { inspectVideoAccessUnit } from "../src/video-codec.js";
 
+// VideoToolbox can write system diagnostics to stderr alongside helper events.
+function helperEvents(stderr: string) {
+  return stderr.split("\n").flatMap(line => {
+    if (line.trimStart().startsWith("{")) return [JSON.parse(line)];
+    if (line.trim()) console.warn(line);
+    return [];
+  });
+}
+
 function run(command: string, args: string[]) {
   return new Promise<{ code: number | null; stdout: Buffer; stderr: string }>((resolve, reject) => {
     const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], timeout: 10_000 });
@@ -64,7 +73,7 @@ test("native output honors CoreMedia framing and keeps concurrent output records
       frames.push(frame.id);
     });
     assert.deepEqual(frames, [1, 2, 3, 4, 5]);
-    const events = result.stderr.trim().split("\n").map(line => JSON.parse(line));
+    const events = helperEvents(result.stderr);
     assert.deepEqual(events.filter(e => e.event === "configuration").map(e => [e.width, e.height, e.orientation]),
       [[320, 640, 1], [160, 320, 1], [320, 160, 3], [640, 320, 3]]);
   });
@@ -73,7 +82,7 @@ test("native output honors CoreMedia framing and keeps concurrent output records
     for (const mode of ["touch-release-failed", "touch-down-uncertain", "touch-release-ok"]) {
       const result = await run(executable, [mode, "4"]);
       assert.equal(result.code, 0, `${mode}: ${result.stderr}`);
-      const complete = result.stderr.split("\n").filter(Boolean).map(line => JSON.parse(line)).find(event => event.event === "input-complete");
+      const complete = helperEvents(result.stderr).find(event => event.event === "input-complete");
       assert.deepEqual(complete, { event: "input-complete", requestId: 17, success: mode === "touch-release-ok" });
     }
   });
@@ -82,7 +91,7 @@ test("native output honors CoreMedia framing and keeps concurrent output records
     for (const mode of ["paired-touch", "rejected-move"]) {
       const result = await run(executable, [mode, "4"]);
       assert.equal(result.code, 0, result.stderr);
-      const outcomes = result.stderr.split("\n").filter(Boolean).map(line => JSON.parse(line)).filter(event => event.event === "input-complete");
+      const outcomes = helperEvents(result.stderr).filter(event => event.event === "input-complete");
       assert.deepEqual(outcomes.map(event => [event.requestId, event.success]), [[1, true], [2, false], [3, true]]);
     }
   });
@@ -90,14 +99,14 @@ test("native output honors CoreMedia framing and keeps concurrent output records
   await t.test("interrupting a double tap cancels the queued second contact and leaves the next hold intact", async () => {
     const result = await run(executable, ["interrupt-tap", "4"]);
     assert.equal(result.code, 0, result.stderr);
-    const outcomes = result.stderr.split("\n").filter(Boolean).map(line => JSON.parse(line)).filter(event => event.event === "input-complete");
+    const outcomes = helperEvents(result.stderr).filter(event => event.event === "input-complete");
     assert.deepEqual(outcomes.map(event => [event.requestId, event.success]), [[2, true], [3, true]]);
   });
 
   await t.test("a rejected shortcut releases all modifiers before the next key", async () => {
     const result = await run(executable, ["shortcut-release", "4"]);
     assert.equal(result.code, 0, result.stderr);
-    const outcomes = result.stderr.split("\n").filter(Boolean).map(line => JSON.parse(line)).filter(event => event.event === "input-complete");
+    const outcomes = helperEvents(result.stderr).filter(event => event.event === "input-complete");
     assert.deepEqual(outcomes.map(event => [event.requestId, event.success]), [[1, false], [2, true]]);
   });
 
@@ -105,7 +114,7 @@ test("native output honors CoreMedia framing and keeps concurrent output records
     for (const [mode, quiet] of [["settle-quiet", true], ["settle-animated", false]] as const) {
       const result = await run(executable, [mode, "4"]);
       assert.equal(result.code, 0, result.stderr);
-      const event = result.stderr.split("\n").filter(Boolean).map(line => JSON.parse(line)).find(event => event.event === "settled");
+      const event = helperEvents(result.stderr).find(event => event.event === "settled");
       assert.deepEqual(event, { event: "settled", requestId: 17, quiet });
       assert.equal(result.stdout.length, 0, "settling depends on damage callbacks without an encoded idle frame");
     }

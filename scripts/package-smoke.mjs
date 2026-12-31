@@ -48,6 +48,9 @@ export async function smokeArtifact({ name, version, command, args, cwd, additio
     const resource = await client.readResource({ uri: "ui://sim-stage/viewer" });
     const viewer = resource.contents.find(content => content.uri === "ui://sim-stage/viewer");
     assert.equal(viewer.mimeType, "text/html;profile=mcp-app");
+    assert.equal(opener._meta.ui.resourceUri, viewer.uri);
+    assert.equal(opener._meta["openai/ui"].preferredModelDisplayMode, "inline");
+    assert.deepEqual(viewer._meta["openai/ui"], { preferredDisplayMode: "inline", availableDisplayModes: ["inline", "fullscreen"] });
     assert.deepEqual(viewer._meta?.ui?.permissions, { clipboardWrite: {} });
     assert.deepEqual(viewer._meta?.ui?.csp, { connectDomains: [], resourceDomains: [], frameDomains: [] });
     assert.match(viewer.text, /<main id="root"><\/main>/);

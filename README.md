@@ -23,7 +23,7 @@ codex plugin marketplace add "$PWD/.dev-plugin" --json
 codex plugin add sim-stage@sim-stage-dev --json
 ```
 
-Start a new Codex chat and ask “Open Sim Stage and show my available simulators.” To update, rerun `bun run dev:plugin` and the two `codex` commands, then start a new chat. Each development build gets a distinct version so the host can refresh its cached copy.
+Start a new Codex chat and ask “Open the Sim Stage widget.” The OpenAI MCP extension prefers inline display and supports fullscreen. Use the standalone preview as a fallback. To update, rerun `bun run dev:plugin` and the two `codex` commands, then start a new chat. Each development build gets a distinct version so the host can refresh its cached copy.
 
 Use current accessibility refs for input and request `screenshot: "always"` for visual checks. The [simulator skill](plugins/sim-stage/skills/drive-simulator/SKILL.md) covers selection, snapshots, settings and cleanup. Sim Stage does not build apps or generate SwiftUI previews.
 

@@ -39,7 +39,7 @@ Use `open_sim_stage` when the user wants to watch, inspect or interact. The view
 
 In the viewer, **More controls → Simulator tools** opens apps and URLs, imports files and installs compatible simulator builds. **Steps** records labeled taps with before/after images for review and replay on the same device. Replay requires the original starting screen. Screenshots and recordings use the host's download support. **Attach screen to chat** sends the image and available accessibility details to conversation context.
 
-In Codex, call `open_sim_stage` from the active conversation to show the viewer in a right-side tab and keep the conversation visible. The global sidebar shortcut has its own host layout; use its split-view control when the user wants it beside chat.
+In Codex, call `open_sim_stage` from the active conversation first. Prefer the embedded OpenAI MCP widget. Let the host expand it to a full panel. Use the in-app browser only for an explicitly requested preview or when the widget is unavailable. The global sidebar shortcut has its own host layout; use its split-view control when the user wants it beside chat.
 
 Confirm a real, fresh device frame is visible before reporting a working stream. An open viewer, a successful tool return or a connected badge alone does not prove healthy video. On video failure, use the viewer's Retry or an explicit screenshot and explain the current mode. Reconnect only the affected expired session after checking inventory; do not repeatedly restart all viewers or kill another run's helpers.
 
