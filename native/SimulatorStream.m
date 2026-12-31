@@ -347,8 +347,19 @@ static BOOL observeOnly = NO;
     NSDictionary *attributes = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(pixelFormat), (id)kCVPixelBufferWidthKey: @(width), (id)kCVPixelBufferHeightKey: @(height), (id)kCVPixelBufferIOSurfacePropertiesKey: @{}, (id)kCVPixelBufferMetalCompatibilityKey: @YES };
     OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, (int32_t)width, (int32_t)height, hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264, (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)attributes, nil, compressedFrame, (__bridge void *)self, &compression);
     if (status) { fail([NSString stringWithFormat:@"Cannot create %@ encoder (%d).", hevc ? @"hardware HEVC" : @"H.264", status]); return NO; }
-    // Keyframes are requested explicitly (first frame, new viewers, and periodically while the screen changes).
-    NSDictionary *properties = @{ (id)kVTCompressionPropertyKey_RealTime: @YES, (id)kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: @YES, (id)kVTCompressionPropertyKey_AllowFrameReordering: @NO, (id)kVTCompressionPropertyKey_ProfileLevel: (id)(hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_Baseline_AutoLevel), (id)kVTCompressionPropertyKey_ExpectedFrameRate: @(MIN(maxFPS, 60)), (id)kVTCompressionPropertyKey_MaxKeyFrameInterval: @600, (id)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: @10, (id)kVTCompressionPropertyKey_MaxFrameDelayCount: @0, (id)kVTCompressionPropertyKey_AverageBitRate: @(hevc ? MAX(width * height * 2.4, 1600000) : MAX(width * height * 4, 2600000)) };
+    NSDictionary *properties = @{
+        (id)kVTCompressionPropertyKey_RealTime: @YES,
+        // The HEVC speed preset blurs small labels at the live stream's bitrate.
+        (id)kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: @(!hevc),
+        (id)kVTCompressionPropertyKey_AllowFrameReordering: @NO,
+        (id)kVTCompressionPropertyKey_ProfileLevel: (id)(hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_Baseline_AutoLevel),
+        (id)kVTCompressionPropertyKey_ExpectedFrameRate: @(MIN(maxFPS, 60)),
+        // Keyframes are also requested explicitly for new viewers and while the screen changes.
+        (id)kVTCompressionPropertyKey_MaxKeyFrameInterval: @600,
+        (id)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: @10,
+        (id)kVTCompressionPropertyKey_MaxFrameDelayCount: @0,
+        (id)kVTCompressionPropertyKey_AverageBitRate: @(hevc ? MAX(width * height * 2.4, 1600000) : MAX(width * height * 4, 2600000)),
+    };
     status = VTSessionSetProperties(compression, (__bridge CFDictionaryRef)properties);
     if (!status) status = VTCompressionSessionPrepareToEncodeFrames(compression);
     if (status) { fail([NSString stringWithFormat:@"Cannot configure %@ encoder (%d).", hevc ? @"HEVC" : @"H.264", status]); return NO; }
