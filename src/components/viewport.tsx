@@ -42,8 +42,12 @@ export function useViewport(state: ViewerState) {
   const max = Math.max(1, fit, maxStreamDimension / edge);
   const atFit = scale === "fit" || !ready;
   const shown = atFit ? fit : display ? scale : Math.min(max, Math.max(min, scale));
+  // A 16:9 iPhone display (including SE) has square corners in both orientations.
+  const squareCorners = device?.family === "phone" && shape &&
+    coordinateSpaceMatchesFrame(shape, shape.width > shape.height ? { width: 16, height: 9 } : { width: 9, height: 16 });
   const style = shape && {
     "--ratio": shape.width / shape.height,
+    "--screen-radius": squareCorners ? "0px" : undefined,
     "--max-w": atFit ? "100cqw" : `${shape.width * shown}px`,
     "--max-h": atFit ? "100cqh" : `${shape.height * shown}px`,
   } as CSSProperties;
