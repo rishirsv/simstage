@@ -42,8 +42,8 @@ export function DeviceBar({ state, controls }: { state: ViewerState; controls?: 
       </Popover.Portal>
     </Popover.Root>
     <span id="video-status" role="status" className="device-status">
-      {pending ? <LoaderCircle className="animate-spin" aria-hidden="true" /> :
-        state.liveEnabled && <Keyboard className="keyboard-focus" aria-hidden="true" />}
+      {pending && <LoaderCircle className="animate-spin" aria-hidden="true" />}
+      <Keyboard className="keyboard-focus" aria-hidden="true" />
       <span className={state.liveEnabled ? "sr-only" : undefined}>{status}</span>
     </span>
     {state.connecting && !open ? <Button size="sm" variant="ghost" onClick={cancelConnection}>Cancel</Button> :
