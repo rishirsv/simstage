@@ -154,6 +154,12 @@ async function saveDocument(id: string, file: Transfer, command: Command) {
   }
 }
 
+export function iOSSimulatorId(session: Session) {
+  const { id, kind, platform } = session.device;
+  if (kind !== "simulator" || !z.uuid().safeParse(id).success || platform !== "iOS") throw new Error("Choose an iOS simulator.");
+  return id;
+}
+
 /** Called inside AppleHub's session queue. Transfers and reversible changes never follow the viewer to another session. */
 export class DeviceOperations {
   constructor(private readonly nativeCommand = native) {}
@@ -201,8 +207,7 @@ export class DeviceOperations {
   }
 
   async run(session: Session, operation: DeviceOperation, command: Command, check?: () => void): Promise<DeviceOperationResult> {
-    const { id, kind, platform } = session.device;
-    if (kind !== "simulator" || !z.uuid().safeParse(id).success || platform !== "iOS") throw new Error("Choose an iOS simulator.");
+    const id = iOSSimulatorId(session);
     const op = deviceOperationSchema.parse(operation);
     switch (op.type) {
       case "displays": {
@@ -217,7 +222,7 @@ export class DeviceOperations {
       }
       case "openURL":
         try { await command(["simctl", "openurl", id, op.url]); }
-        catch { throw new Error("The simulator couldn’t open this URL. Check the address and installed apps."); }
+        catch (cause) { throw new Error("Couldn’t confirm the link opened. Check the simulator before trying again.", { cause }); }
         return {};
       case "install": {
         const { path, executable, cancelled } = await this.nativeCommand(id, "choose");

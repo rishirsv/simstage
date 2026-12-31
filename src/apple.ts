@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { DeviceOperations } from './device-ops.js';
+import { DeviceOperations, iOSSimulatorId } from './device-ops.js';
 import type { DeviceOperation, DeviceOperationResult } from './device-ops-shared.js';
 import { sendKeyboard } from './keyboard-device.js';
 import type { KeyboardInput } from './keyboard-schema.js';
@@ -14,7 +14,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { parseHierarchy, resolveElement, summarizeHierarchy, type Rect, type ScreenElement } from './elements.js';
-import { actionSchema, settingsSchema, textSizeSchema, type Capture, type ConnectedSession, type Device, type DeviceAction, type DeviceActivity, type DeviceFocus, type DeviceSettings, type ElementTarget, type HubState, type LiveInput, type ScreenshotMode, type Session, type SessionOrigin } from './shared.js';
+import { actionSchema, bundleIdSchema, settingsSchema, textSizeSchema, type Capture, type ConnectedSession, type Device, type DeviceAction, type DeviceActivity, type DeviceFocus, type DeviceSettings, type ElementTarget, type HubState, type LiveInput, type ScreenshotMode, type Session, type SessionOrigin } from './shared.js';
 import { DeviceConflictError, SessionRegistry } from './session-registry.js';
 import { SimulatorObserver } from './simulator-observer.js';
 import { GestureUnavailableError, SimulatorVideo, type VideoBatch, type VideoStream } from './video.js';
@@ -531,15 +531,30 @@ export class AppleHub {
     });
   }
 
+  // Called inside the session queue. A navigation action must keep discovery,
+  // dispatch and its returned screen in the same queue operation.
+  private runUtility(session: NativeSession, operation: DeviceOperation, beforeMutation?: () => void) {
+    if (beforeMutation) {
+      beforeMutation();
+      session.snapshot = undefined;
+      session.actionObservation = undefined;
+    }
+    return this.deviceOps.run(session.public, operation, (args, timeout) => this.boundary.command(args, timeout), beforeMutation);
+  }
+
+  private async installedBundle(session: NativeSession, name: string) {
+    const { apps } = await this.runUtility(session, { type: 'apps' });
+    const matches = apps!.filter(app => app.name.trim().toLowerCase() === name.toLowerCase());
+    if (!matches.length) throw new Error('No exact match. Search installed names and bundle IDs with simulator_apps.');
+    if (matches.length > 1) throw new Error('Multiple apps have that name. Use simulator_apps to choose a bundleId.');
+    return bundleIdSchema.parse(matches[0].id);
+  }
+
   async utilities(sessionId: string, operation: DeviceOperation): Promise<DeviceOperationResult> {
     const mutatesScreen = ['set', 'restore', 'openURL', 'install'].includes(operation.type);
     const check = mutatesScreen ? this.inputGuard(sessionId, true) : undefined;
     return this.serial(sessionId, async session => {
-      const dispatch = () => {
-        check?.();
-        if (mutatesScreen) session.snapshot = undefined;
-        return this.deviceOps.run(session.public, operation, (args, timeout) => this.boundary.command(args, timeout), check);
-      };
+      const dispatch = () => this.runUtility(session, operation, check);
       if (operation.type !== 'set' && operation.type !== 'restore') return dispatch();
       const deviceId = session.public.device.id;
       return this.registry.lifecycle(deviceId, async () => {
@@ -1068,6 +1083,8 @@ export class AppleHub {
     const check = this.inputGuard(sessionId);
     return this.serial(sessionId, async (session) => {
       this.requireSimulator(session, options);
+      // Reject unsupported destinations before even a requested snapshot check.
+      if (action.type === 'openURL' || (action.type === 'launchApp' && action.name)) iOSSimulatorId(session.public);
       const simulator = session.public.device.kind === 'simulator';
       let helper = simulator && this.video.hasCapture(sessionId);
       if ((options.settle ?? true) && simulator && !helper) {
@@ -1231,9 +1248,15 @@ export class AppleHub {
           break;
         }
         case 'orientation': note(`Rotate to ${orientationNames[action.orientation]}`); observation = await synthesize(`orientation ${action.orientation}`); break;
+        case 'openURL':
+          note('Open link');
+          await this.runUtility(session, action, check);
+          if (options.settle === false) observation = await synthesize('');
+          break;
         case 'openSettings':
         case 'launchApp': {
-          const bundle = action.type === 'openSettings' ? 'com.apple.Preferences' : action.bundleId;
+          const bundle = action.type === 'openSettings' ? 'com.apple.Preferences' : action.bundleId ?? await this.installedBundle(session, action.name!);
+          check();
           note(action.type === 'openSettings' ? 'Open Settings' : `Open ${bundle}`);
           if (session.public.device.kind === 'simulator') {
             // Xcode activation can block the viewer for seconds after launch.
@@ -1248,7 +1271,7 @@ export class AppleHub {
         }
       }
       let quiet = false;
-      if ((options.settle ?? true) && this.observer && !this.video.hasCapture(sessionId) && (session.observerPid !== session.applicationPid || action.type === 'launchApp' || action.type === 'openSettings')) {
+      if ((options.settle ?? true) && this.observer && !this.video.hasCapture(sessionId) && (session.observerPid !== session.applicationPid || action.type === 'launchApp' || action.type === 'openSettings' || action.type === 'openURL')) {
         // Relaunching an app can invalidate its surface subscription.
         await this.observer.restart(sessionId, session.public.device.id).catch(() => {});
         session.observerPid = session.applicationPid;

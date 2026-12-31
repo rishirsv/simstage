@@ -17,6 +17,12 @@ Reuse a suitable session listed on this server. Viewer selection stays on this s
 
 For an eligible physical-device session, use `device_capture` and `device_action`; the `simulator_*` observation and input tools reject physical devices. Live simulator video capabilities do not establish physical-device video support.
 
+## Navigate directly
+
+When the destination is known, pass `sessionId` and one `action` to `device_action`. Use `{"type":"launchApp","bundleId":"com.apple.mobilesafari"}` or `{"type":"openSettings"}`. On iOS simulators, `{"type":"launchApp","name":"Safari"}` requires one exact name. For partial or duplicate names, call `simulator_apps` with a `query` and choose a returned bundle ID.
+
+For an authorized web or app link on an iOS simulator, use `{"type":"openURL","url":"sample://articles/42"}`. Use a known destination without credentials. Check the returned screen for the intended content or a prompt. If delivery is unclear, observe again before another action.
+
 ## Observe, act, verify
 
 1. Read `simulator_get_state` with the returned `sessionId`. Use `screenshot: "always"` for layout, color, images or screenshot evidence; the default `"auto"` can return text without an image.
@@ -27,7 +33,7 @@ Prefer current refs or accessibility selectors over coordinates. Selectors use `
 
 Use logical device points from `coordinateSpace`. Convert a full-resolution screenshot position with `x = pixelX × coordinateSpace.width / screenshot.width` and the corresponding height ratio for `y`. Check the current bounds and orientation before acting. `simulator_drag` takes logical `from` and `to` points. Scroll `direction: "down"` reveals content below. Typing can focus its `target` and enter text in one operation. `simulator_press_key` supports Return, Tab, Backspace, Home, Lock, VolumeUp and VolumeDown.
 
-Use `device_action` for `openSettings`, `launchApp` by known bundle ID, orientation and hardware buttons. It also accepts element targets, requiring the current `snapshot` when a ref is used. Leave settling enabled for checks. An app may stay in portrait even if the device rotates.
+Use `device_action` for orientation and hardware buttons. It also accepts element targets, requiring the current `snapshot` when a ref is used. Leave settling enabled for checks. An app may stay in portrait even if the device rotates.
 
 For a curved or two-finger simulator gesture, pass `device_action` an action with `type: "path"` and 2–256 `points`. Each point has logical `x`, `y` and integer `dt` in milliseconds since the previous point. Start at zero. Use at most 1,000 ms per interval and 5,000 ms total. For two fingers, include `second: {x, y}` at every point. Verify the outcome. If a person interrupts a gesture or a request times out, wait for control to return and observe before deciding whether another action is needed.
 

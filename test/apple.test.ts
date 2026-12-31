@@ -6,6 +6,7 @@ import test, { type TestContext } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { AppleHub, SessionExpiredError, appleToolData, resolveSimulatorType, scrollFromPoint, scrollGesture, scrollRegion, appearanceSettings, imageInfo, jpegDimensions, keyboardCommand, logicalDimensions, physicalDevices, pngDimensions, simulatorDevices, type AppleBoundary } from '../src/apple.js';
 import { actionSchema } from '../src/shared.js';
+import { DeviceOperations } from '../src/device-ops.js';
 import { callHubTool } from '../src/mcp.js';
 import { SessionRegistry } from '../src/session-registry.js';
 import { GestureUnavailableError, SimulatorVideo, type VideoBatch } from '../src/video.js';
@@ -613,6 +614,9 @@ test('simulator-only operations reject physical sessions before capture or input
   const commands = f.commands.length;
   await assert.rejects(f.hub.capture(session.id, { simulatorOnly: true }), /require a simulator session/);
   await assert.rejects(f.hub.action(session.id, { type: 'pressKey', key: 'Home' }, { simulatorOnly: true }), /require a simulator session/);
+  await assert.rejects(f.hub.action(session.id, { type: 'launchApp', name: 'Safari' }, { snapshot: 1 }), /iOS simulator/);
+  await assert.rejects(f.hub.action(session.id, { type: 'openURL', url: 'reader://articles/42' }, { snapshot: 1 }), /iOS simulator/);
+  assert.equal((await callHubTool(f.hub, 'simulator_apps', { sessionId: session.id })).isError, true);
   await assert.rejects(f.hub.settings(session.id, { appearance: 'dark' }, { simulatorOnly: true }), /require a simulator session/);
   assert.equal(f.calls.length, calls);
   assert.equal(f.commands.length, commands);
@@ -966,6 +970,64 @@ async function presentationFixture(t: TestContext) {
   const session = await f.hub.connect(id);
   return { f, guest, session, id };
 }
+
+test('simulator app lookup filters names and IDs but launch requires a unique exact name', async t => {
+  const { f, session, id } = await presentationFixture(t);
+  const apps = [
+    { name: 'Notes', id: 'com.example.notes', user: true },
+    { name: 'NOTES', id: 'com.system.notes', user: false },
+    { name: 'Reader', id: 'dev.example.books', user: true },
+    { name: 'Unsafe', id: '--console', user: true },
+  ];
+  Reflect.set(f.hub, 'deviceOps', new DeviceOperations(async (device, operation) => {
+    assert.equal(device, id);
+    assert.equal(operation, 'apps');
+    return { apps };
+  }));
+  const sessionId = session.id;
+  for (const query of ['READ', 'Books']) {
+    const result = await callHubTool(f.hub, 'simulator_apps', { sessionId, query });
+    assert.deepEqual(result.content, [{ type: 'text', text: '["Reader","dev.example.books"]' }]);
+  }
+  const open = (name: string) => callHubTool(f.hub, 'device_action', { sessionId, action: { type: 'launchApp', name }, settle: false, screenshot: 'never' });
+  for (const name of ['Read', 'Notes', 'Unsafe']) assert.equal((await open(name)).isError, true);
+  await writeFile(f.hierarchyPath, 'Application bundle identifier: dev.example.books\n' + portrait);
+  const state = (await open('reader'))._meta?.['sim-stage/data'] as { bundleId?: string };
+  assert.equal(state.bundleId, 'dev.example.books');
+  assert.deepEqual(f.commands.filter(args => args[1] === 'launch'), [['simctl', 'launch', id, 'dev.example.books']]);
+  assert.equal(f.calls.some(call => call.args.interactionCommand), false);
+});
+
+test('a disconnect during app discovery cancels the pending launch', async t => {
+  const { f, session } = await presentationFixture(t);
+  let closing: Promise<void> | undefined;
+  Reflect.set(f.hub, 'deviceOps', new DeviceOperations(async () => {
+    closing = f.hub.disconnect(session.id);
+    return { apps: [{ name: 'Reader', id: 'dev.example.books', user: true }] };
+  }));
+  await assert.rejects(f.hub.action(session.id, { type: 'launchApp', name: 'Reader' }), SessionExpiredError);
+  await closing;
+  assert.equal(f.commands.some(args => args[1] === 'launch'), false);
+});
+
+test('opening an app link returns a fresh observation and never replays uncertain input', async t => {
+  const { f, session, id } = await presentationFixture(t);
+  const action = { type: 'openURL', url: 'reader://articles/42' } as const;
+  f.setCommandHook(async args => {
+    if (args[1] === 'openurl') await writeFile(f.hierarchyPath, 'Application bundle identifier: dev.example.books\n' + portrait);
+    return undefined;
+  });
+  const result = await f.hub.action(session.id, action, { settle: false });
+  assert.equal(result.bundleId, 'dev.example.books');
+  assert.notEqual(result.snapshot, session.observation.snapshot);
+  f.setCommandHook(async () => { throw new Error('lost reply'); });
+  const unknown = await callHubTool(f.hub, 'device_action', { sessionId: session.id, action: { type: 'openURL', url: 'reader://articles/43' } });
+  assert.equal(unknown.isError, true);
+  assert.ok(!JSON.stringify(unknown.content).includes('reader://'));
+  assert.deepEqual(f.commands.filter(args => args[1] === 'openurl'), [
+    ['simctl', 'openurl', id, action.url], ['simctl', 'openurl', id, 'reader://articles/43'],
+  ]);
+});
 
 test('temporary controls require a single holder and restore before handing off a shared simulator', async t => {
   const { f, guest, session, id } = await presentationFixture(t);
