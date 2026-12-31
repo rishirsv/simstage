@@ -90,12 +90,12 @@ export class SimulatorVideoPlayer {
             this.latestFrame.frame.close();
           }
           this.latestFrame = { frame, metadata: metadata.frame, receivedAt: metadata.receivedAt };
-          // A low-latency canvas can submit immediately. Still coalesce bursts
-          // and wait for the newest output when the decoder has a backlog.
-          if (this.paint === undefined) {
-            if (this.immediate && !this.metadata.size) this.drawLatest();
-            else this.paint = requestAnimationFrame(() => this.drawLatest());
-          }
+          // While decoding a burst, a refresh can show the latest available
+          // output. Once caught up, a low-latency canvas needn't wait for it.
+          if (this.immediate && !this.metadata.size) {
+            if (this.paint !== undefined) cancelAnimationFrame(this.paint);
+            this.drawLatest();
+          } else if (this.paint === undefined) this.paint = requestAnimationFrame(() => this.drawLatest());
         },
         error: error => this.fail(new Error(`Live video decoder failed: ${error.message}`)),
       });

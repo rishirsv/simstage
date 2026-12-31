@@ -64,6 +64,14 @@ function fixture(t: TestContext, script?: string) {
   return { video, children, devices, touched };
 }
 
+// A slow helper start can span multiple empty relay polls.
+async function readFrameBatch(video: SimulatorVideo, sessionId: string, streamId: string) {
+  for (;;) {
+    const batch = await video.read(sessionId, streamId);
+    if (batch.frames.length) return batch;
+  }
+}
+
 async function viewer(t: TestContext, url: string) {
   const socket = new WebSocket(url);
   t.after(() => socket.terminate());
@@ -415,9 +423,9 @@ test("MCP relays share capture with WebSocket viewers and release only their own
 });
 
 test("native errors reject pending MCP reads and release the encoder", async t => {
-  const f = fixture(t, "setTimeout(() => { process.stderr.write(JSON.stringify({ event: 'error', message: 'Native video failed.' })); process.exitCode = 1; }, 30)");
+  const f = fixture(t, "process.stderr.write(JSON.stringify({ event: 'error', message: 'Native video failed.' })); process.exitCode = 1;");
   const stream = await f.video.stream("session-one", "simulator-one");
-  await assert.rejects(f.video.read("session-one", stream.streamId!), /Native video failed/);
+  await assert.rejects(deadline(readFrameBatch(f.video, "session-one", stream.streamId!)), /Native video failed/);
   assert.equal(f.children.length, 1);
   assert.notEqual(f.children[0]!.exitCode, null);
   assert.equal((Reflect.get(f.video, "relays") as Map<string, unknown>).size, 0);
@@ -554,7 +562,8 @@ test("a size change keeps the pending relay read, live contact and sequence on o
     }
   `));
   const id = (await f.video.stream("session", "phone")).streamId!;
-  const first = await f.video.read("session", id);
+  const first = await deadline(readFrameBatch(f.video, "session", id));
+  assert.deepEqual(first.frames.map(frame => frame.id), [1]);
   const point = { x: .3, y: .5, dt: 0 };
   const down = f.video.input("session", [{ type: "down", ...point }], id, 1);
   const next = f.video.read("session", id);
@@ -713,9 +722,7 @@ test("an observation tolerates a single emitted frame but detects motion or tear
   `));
   assert.equal(f.video.watchFrames("session"), undefined);
   const stream = await f.video.stream("session", "phone");
-  const nextFrame = async () => {
-    while (!(await f.video.read("session", stream.streamId!)).frames.length) {}
-  };
+  const nextFrame = () => readFrameBatch(f.video, "session", stream.streamId!);
   await deadline(nextFrame());
   const changed = f.video.watchFrames("session")!;
   for (const sequence of [1, 2]) {
@@ -793,7 +800,7 @@ test("session and hub shutdown end pending MCP reads and release every relay", a
   const f = fixture(t, singleFrame);
   const first = await f.video.stream("session-one", "simulator-one");
   const second = await f.video.stream("session-two", "simulator-two");
-  const batches = await Promise.all([f.video.read("session-one", first.streamId!), f.video.read("session-two", second.streamId!)]);
+  const batches = await deadline(Promise.all([readFrameBatch(f.video, "session-one", first.streamId!), readFrameBatch(f.video, "session-two", second.streamId!)]));
   assert.ok(batches.every(batch => batch.frames.length === 1));
   const firstRead = assert.rejects(f.video.read("session-one", first.streamId!), /stream stopped/);
   const unaffected = f.video.read("session-two", second.streamId!);
