@@ -25,9 +25,8 @@ export async function startPreview(hub: Hub, assetRoot: URL, options: { port?: n
         for await (const chunk of request) { body += chunk; if (body.length > 65536) throw new Error("Tool request is too large."); }
         const input = JSON.parse(body) as { name?: unknown; arguments?: unknown };
         if (typeof input.name !== "string") throw new Error("Tool name is required.");
-        // A keyboard batch can be waiting behind a slow accessibility read
-        // when the viewer changes focus or disconnects.
-        const pending = input.name === "device_keyboard" ? new AbortController() : undefined;
+        // A disconnected viewer cannot use a pending stream or keyboard batch.
+        const pending = input.name === "device_keyboard" || input.name === "device_stream" ? new AbortController() : undefined;
         if (pending) {
           if (response.destroyed) return;
           response.once("close", () => pending.abort());

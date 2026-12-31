@@ -176,6 +176,21 @@ test("an embedded viewer can open and read in one request without exposing video
   assert.deepEqual(calls.at(-1), ["streamStop", session.id, streamId]);
 });
 
+test("cancelling a bundled stream read releases the unpublished relay", async () => {
+  const { hub, calls } = fakeHub();
+  const request = new AbortController();
+  const read = hub.streamRead;
+  hub.streamRead = async (id, streamId) => {
+    const batch = await read(id, streamId);
+    request.abort();
+    return batch;
+  };
+  const result = await callHubTool(hub, "device_stream", { sessionId: session.id, initialBatch: true }, request.signal);
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent, undefined);
+  assert.deepEqual(calls.at(-1), ["streamStop", session.id, "a".repeat(48)]);
+});
+
 test("invalid or arbitrary device commands are rejected before calling Apple", async () => {
   const { hub, calls } = fakeHub();
   for (const args of [

@@ -209,9 +209,12 @@ export async function callHubTool(hub: Hub, name: string, args: unknown, signal?
         const descriptor = dataResult({ ...stream, resizable: true });
         // Reading consumes the single-use ticket, so only an embedded viewer
         // can opt in. WebSocket viewers still redeem their own ticket.
-        if (!input.initialBatch || !stream.streamId) return descriptor;
+        if (!stream.streamId) return descriptor;
         try {
+          signal?.throwIfAborted();
+          if (!input.initialBatch) return descriptor;
           const batch = await hub.streamRead(input.sessionId, stream.streamId);
+          signal?.throwIfAborted();
           return { ...descriptor, _meta: { "sim-stage/video": batch } };
         } catch (error) {
           // The caller never received a descriptor and cannot stop this relay.
