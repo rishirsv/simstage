@@ -110,6 +110,24 @@ test("native video rejects zero and excessive access-unit lengths before waiting
   }
 });
 
+test("queued small frames release oversized pipe buffers and large reads stay zero-copy", () => {
+  for (const bytes of [512, 24 * 1024]) {
+    const frame = packet(Buffer.alloc(bytes, 0x41));
+    const slab = Buffer.alloc(64 * 1024);
+    frame.copy(slab);
+    const packets: Buffer[] = [];
+    new AccessUnitReader().push(slab.subarray(0, frame.length), (unit, raw) => {
+      assert.deepEqual(unit.data, frame.subarray(20));
+      assert.equal(unit.data.buffer, raw.buffer);
+      packets.push(raw);
+    });
+    assert.equal(packets.length, 1);
+    assert.deepEqual(packets[0], frame.subarray(4));
+    if (bytes === 512) assert.ok(packets[0]!.buffer.byteLength < slab.length);
+    else assert.equal(packets[0]!.buffer, slab.buffer);
+  }
+});
+
 test("issuing a stream capability binds only to loopback and starts no capture helper", async t => {
   const f = fixture(t);
   const stream = await f.video.stream("session-one", "simulator-one");
