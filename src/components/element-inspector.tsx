@@ -4,7 +4,7 @@ import { Button } from "./ui/button.js";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "./ui/input-group.js";
 import { Toggle } from "./ui/toggle.js";
 import { tapElement } from "./capture-tools.js";
-import type { ScreenElement } from "../elements.js";
+import { searchElements, type ScreenElement } from "../elements.js";
 import { refreshCapture, setAccessibility, type ViewerState } from "../viewer-controller.js";
 
 const name = (item: ScreenElement) => item.label || item.placeholder || item.identifier || item.role;
@@ -37,10 +37,8 @@ export function ElementInspector({ state, elements, selected, query, inspecting,
 }) {
   const enabled = state.session?.accessibilityEnabled;
   const disabled = !state.liveEnabled || state.busy || state.ended;
-  const filter = query.trim().toLocaleLowerCase();
-  const filtered = useMemo(() => filter ? elements.filter(item =>
-    [item.ref, item.label, item.identifier, item.role, item.value, item.placeholder].some(value => value?.toLocaleLowerCase().includes(filter)),
-  ) : elements, [elements, filter]);
+  const filter = query.trim();
+  const filtered = useMemo(() => filter ? searchElements(elements, filter).matches : elements, [elements, filter]);
   const observed = state.capture && new Date(state.capture.capturedAt).toLocaleTimeString();
   const detail = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {

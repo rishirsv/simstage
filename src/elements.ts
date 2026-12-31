@@ -159,9 +159,29 @@ export function summarizeHierarchy(hierarchy: string, bounds: { width: number; h
   return { bundleId, appLabel, elements };
 }
 
-const quote = (text: string, limit = 80) => JSON.stringify(text.length > limit ? `${text.slice(0, limit - 1)}…` : text);
+/** Search the same fields in the inspector and in a model's read-only observation. */
+export function searchElements(elements: ScreenElement[], query: string) {
+  // Find offsets in the original string. Case conversion can change its length.
+  const pattern = new RegExp(query.replace(/[.*+?^$()|[\]{}\\]/g, '\\$&'), 'iu');
+  const matches = elements.filter(item =>
+    [item.ref, item.label, item.identifier, item.role, item.role === 'SecureTextField' ? undefined : item.value, item.placeholder]
+      .some(value => value && pattern.test(value)),
+  );
+  return { matches, pattern };
+}
 
-export function formatElement(element: ScreenElement): string {
+export function formatElement(element: ScreenElement, pattern?: RegExp): string {
+  // Keep a match deep in a long label visible without returning the entire field.
+  function quote(text: string, limit = 80) {
+    if (text.length <= limit) return JSON.stringify(text);
+    const match = pattern?.exec(text);
+    if (match && match.index + match[0].length >= limit) {
+      const index = match.index;
+      const end = index + match[0].length + 20;
+      return JSON.stringify((index > 20 ? '…' : '') + text.slice(Math.max(0, index - 20), end) + (end < text.length ? '…' : ''));
+    }
+    return JSON.stringify(`${text.slice(0, limit - 1)}…`);
+  }
   const parts = [element.ref, element.role];
   if (element.label) parts.push(quote(element.label));
   if (element.identifier) parts.push(`id=${quote(element.identifier, 60)}`);
@@ -203,7 +223,7 @@ export function resolveElement(elements: ScreenElement[], query: ElementQuery): 
   const controls = matches.filter(element => interactive.has(element.role));
   const pool = controls.length ? controls : matches;
   if (pool.length > 1) {
-    throw new Error(`${pool.length} elements match ${JSON.stringify(query)}; pass a ref or index:\n${pool.slice(0, 8).map(formatElement).join('\n')}`);
+    throw new Error(`${pool.length} elements match ${JSON.stringify(query)}; pass a ref or index:\n${pool.slice(0, 8).map(element => formatElement(element)).join('\n')}`);
   }
   return pool[0]!;
 }
