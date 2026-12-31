@@ -415,9 +415,13 @@ test("MCP relays share capture with WebSocket viewers and release only their own
 });
 
 test("native errors reject pending MCP reads and release the encoder", async t => {
-  const f = fixture(t, "setTimeout(() => { process.stderr.write(JSON.stringify({ event: 'error', message: 'Native video failed.' })); process.exitCode = 1; }, 30)");
+  const f = fixture(t, "process.stderr.write(JSON.stringify({ event: 'error', message: 'Native video failed.' })); process.exitCode = 1;");
   const stream = await f.video.stream("session-one", "simulator-one");
-  await assert.rejects(f.video.read("session-one", stream.streamId!), /Native video failed/);
+  // The helper can take longer than an empty relay poll to start under load.
+  const firstFrame = async () => {
+    while (!(await f.video.read("session-one", stream.streamId!)).frames.length) {}
+  };
+  await assert.rejects(deadline(firstFrame()), /Native video failed/);
   assert.equal(f.children.length, 1);
   assert.notEqual(f.children[0]!.exitCode, null);
   assert.equal((Reflect.get(f.video, "relays") as Map<string, unknown>).size, 0);
